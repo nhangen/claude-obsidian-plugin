@@ -7,10 +7,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   bash-tests:
     name: Bash suites on Ubuntu
-    runs-on: ubuntu-latest
+    runs-on: local-ci-f352b338f144a0d1
     env:
       PYTHONDONTWRITEBYTECODE: '1'
       OBSIDIAN_PUBLIC_CLIENT_SOURCE: ${{ github.workspace }}/.test-deps/obsidian-mcp
@@ -56,7 +60,7 @@ jobs:
     name: Publish synchronized marketplace packages
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     needs: bash-tests
-    runs-on: ubuntu-latest
+    runs-on: local-ci-f352b338f144a0d1
     permissions:
       contents: write
     concurrency:
