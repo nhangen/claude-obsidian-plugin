@@ -170,7 +170,9 @@ Choose the right lens; do not query all of them.
 
 - File/insert with judgment (route + template + dedup).
 - Decide cluster promotion from the substrate's raw `CLUSTER` candidates.
-- Fill/normalize frontmatter only when asked (never on the tick).
+- Fill/normalize frontmatter only when asked (never on the tick). Keeper inserts
+  fill required frontmatter (tags/date) themselves at write time; the tick's
+  gap scan should stay quiet for keeper-written notes.
 - Adjudicate quarantined `.sync-conflict-*` files surfaced under `.vaultkeeper-quarantine/`.
 
 ## Hard Rules

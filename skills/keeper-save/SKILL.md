@@ -22,8 +22,11 @@ local procedure below. No vault mount, local keeper, watcher, or librarian write
 - INSERT uses `obsidian_keeper_save` with `title`, exact `body`, resolved
   `folder_hint`, `resolved: true`, and a stable `idempotency_key`. The API derives
   the filename from title; do not send `target`. Verify the advertised schema
-  before translating a caller's exact target. Omit `type` unless metadata
-  injection was requested; a verbatim body must not acquire extra frontmatter.
+  before translating a caller's exact target. The keeper fills required
+  frontmatter the payload lacks (tags from the folder, date from a filename
+  date) per the vault's `frontmatter_required`; pass `type`, `links`, `date`,
+  or `tags` only when the caller asked for them. Existing frontmatter keys are
+  never replaced or duplicated.
   Pass `session_link_date` only when requested.
 - APPEND uses `obsidian_daily_append`: body becomes `content`, target becomes
   `target_path`, or pass `date` without `target_path`; preserve `section`,

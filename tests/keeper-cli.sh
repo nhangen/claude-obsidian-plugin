@@ -428,6 +428,61 @@ grep -qxF -- '- [[Notes/2026-06-29-derived-title]]' "$V/Notes/INDEX.md" || fail 
 bash "$KEEPER" insert --vault "$V" --target "Notes/plain.md" --body-file "$TMP/note.md" >/dev/null
 grep -qxF -- '- [[Notes/plain]]' "$V/Notes/INDEX.md" || fail "default title (no date prefix) failed"
 
+# I7b: a bare body acquires required frontmatter — tags from the target folder.
+#      Without this, every resolved insert (the fast path that skips the
+#      librarian) landed a metadata-less note the tick immediately flagged as a
+#      frontmatter gap. Date filling is config-driven: see I7f.
+printf 'Bare body\n' > "$TMP/bare.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-bare-fm.md" --body-file "$TMP/bare.md" >/dev/null
+BF="$V/Notes/2026-06-29-bare-fm.md"
+[ "$(head -1 "$BF")" = "---" ]                     || fail "bare insert acquired no frontmatter"
+grep -q '^tags: \[notes\]$' "$BF"                 || fail "bare insert did not infer tags from the folder"
+grep -q '^Bare body$' "$BF"                       || fail "frontmatter injection disturbed the body"
+
+# I7c: existing frontmatter is preserved; only required keys the note lacks are
+#      added. Caller/librarian-authored keys must never be replaced or moved.
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-fm-keep.md" --body-file "$TMP/note.md" >/dev/null
+KF="$V/Notes/2026-06-29-fm-keep.md"
+grep -q '^date: 2026-06-29$' "$KF"                || fail "existing date key was not preserved"
+[ "$(grep -c '^date: 2026-06-29$' "$KF")" = "1" ] || fail "existing date key duplicated"
+grep -q '^tags: \[notes\]$' "$KF"                 || fail "missing required tags not added to existing frontmatter"
+[ "$(head -1 "$KF")" = "---" ] && [ "$(sed -n '4p' "$KF")" = "---" ] \
+  || fail "frontmatter block malformed after fill:"$'\n'"$(cat "$KF")"
+
+# I7d: --tags/--date override inference; a malformed --date is rejected
+printf 'Override body\n' > "$TMP/ovr.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-ovr.md" --body-file "$TMP/ovr.md" \
+  --tags "custom-a, custom-b" >/dev/null
+OV="$V/Notes/2026-06-29-ovr.md"
+grep -q '^tags: \[custom-a, custom-b\]$' "$OV"    || fail "--tags override not written"
+grep -q '^date: 2025-01-02$' "$OV" \
+  && fail "--date must not be written when it is not a required key"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-ovr-dated.md" --body-file "$TMP/ovr.md" \
+  --tags "custom-a" --date 2025-01-02 >/dev/null
+grep -q '^date: 2025-01-02$' "$V/Notes/2026-06-29-ovr-dated.md" \
+  || fail "explicit --date not written when the note names no date"
+bash "$KEEPER" insert --vault "$V" --target "Notes/bad-date.md" --body-file "$TMP/ovr.md" \
+  --date "2025/01/02" 2>/dev/null && fail "malformed --date must fail"
+
+# I7e: an idempotency replay hashes the STAGED body — a same-key replay with
+#      the same payload is skipped, not a CONFLICT (injection happens before
+#      the body is hashed, so retries hash exactly what was stored).
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-fm.md" \
+  --body-file "$TMP/bare.md" --idempotency-key fm-replay-1 >/dev/null
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-fm.md" \
+  --body-file "$TMP/bare.md" --idempotency-key fm-replay-1 >/dev/null \
+  || fail "same-payload replay after frontmatter injection must skip, not conflict"
+
+# I7f: frontmatter_required from the config drives what gets filled — a config
+#      requiring tags+date fills both on a bare body with no date in its name.
+FMV="$TMP/fm-vault"; mkdir -p "$FMV/.obsidian"
+printf -- '---\nfrontmatter_required: tags date\nvault_path: %s\n---\n' "$FMV" > "$TMP/fm-cfg.md"
+OBSIDIAN_LOCAL_MD="$TMP/fm-cfg.md" bash "$KEEPER" insert \
+  --vault "$FMV" --target "Projects/nh/2026-06-29-fm-req.md" --body-file "$TMP/bare.md" >/dev/null
+RF="$FMV/Projects/nh/2026-06-29-fm-req.md"
+grep -q '^tags: \[projects, nh\]$' "$RF"          || fail "config-required tags not filled"
+grep -q '^date: 2026-06-29$' "$RF"                || fail "config-required date not filled from filename"
+
 # I8: insert path-traversal guard
 bash "$KEEPER" insert --vault "$V" --target "../evil.md" --body-file "$TMP/note.md" 2>/dev/null && fail "insert path traversal must fail"
 [ -f "$TMP/evil.md" ] && fail "insert traversal wrote outside the vault"
