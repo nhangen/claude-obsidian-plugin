@@ -99,7 +99,12 @@ set -e
   || fail "insert race did not return one committed outcome"
 [ "$(grep -l '"status":"conflict"' "$TMP/inserts/"*.json | wc -l | tr -d ' ')" = 1 ] \
   || fail "insert race did not return one conflict outcome"
-cmp -s "$V/Notes/collision.md" "$TMP/one.md" || cmp -s "$V/Notes/collision.md" "$TMP/two.md" \
+# The stored note is exactly one winner's body with required frontmatter staged
+# in; an interleave, a doubled block, or truncation matches neither.
+for n in one two; do
+  { printf -- '---\ntags: [notes]\n---\n\n'; cat "$TMP/$n.md"; } > "$TMP/expect-$n.md"
+done
+cmp -s "$TMP/expect-one.md" "$V/Notes/collision.md" || cmp -s "$TMP/expect-two.md" "$V/Notes/collision.md" \
   || fail "insert collision truncated or interleaved the note"
 
 OUTSIDE="$TMP/outside"

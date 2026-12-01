@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
-# vaultkeeper-backfill-frontmatter.sh — safely backfill missing frontmatter tags
-# in bounded batches with dry-run mode, note body preservation, and mtime preservation.
+# vaultkeeper-backfill-frontmatter.sh — safely backfill missing frontmatter
+# (tags, and date from a filename date) in bounded batches with dry-run mode,
+# note body preservation, and mtime preservation. Required keys come from the
+# vault config's frontmatter_required (default: tags). Keys the backfill
+# cannot infer (everything but tags/date) are reported, never guessed.
 #
 # Usage:
 #   scripts/vaultkeeper-backfill-frontmatter.sh [--vault <dir>] [--limit <N>] [--dry-run|--apply]
@@ -64,7 +67,7 @@ _infer_tags() {
 }
 
 _patch_frontmatter() {
-  local file="$1" tags="$2" tmp="$3"
+  local file="$1" lines="$2" tmp="$3"
   local has_fm=0
   if [ -f "$file" ]; then
     local first
@@ -86,32 +89,44 @@ _patch_frontmatter() {
     if [ -z "$closing" ]; then
       return 3
     fi
-    # Has frontmatter: check if tags: already present
-    local has_tags=0
-    if frontmatter_keys "$file" | grep -qxF "tags"; then
-      has_tags=1
+    local keys_have
+    keys_have="$(frontmatter_keys "$file" | sort -u)"
+    # Drop any line whose key the note already carries — replace nothing the
+    # librarian or caller authored.
+    local kept="" key line
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      key="${line%%:*}"
+      if ! printf '%s\n' "$keys_have" | grep -qxF "$key"; then
+        if [ -n "$kept" ]; then
+          kept="$kept
+$line"
+        else
+          kept="$line"
+        fi
+      fi
+    done <<< "$lines"
+    if [ -z "$kept" ]; then
+      # Every requested key is already present: stage a copy so dry-run and
+      # apply agree the note needs no change.
+      cat "$file" > "$tmp"
+      return 0
     fi
 
-    if [ "$has_tags" = "1" ]; then
-      # Replace existing tags line inside frontmatter
-      awk -v tags="tags: [${tags}]" '
-        NR==1 && $0 ~ /^---/ { print; in_fm=1; next }
-        in_fm && $0 ~ /^---/ { in_fm=0; print; next }
-        in_fm && $0 ~ /^tags:/ && !done { print tags; done=1; next }
-        { print }
-      ' "$file" > "$tmp"
-    else
-      # Insert tags line before closing ---
-      awk -v tags="tags: [${tags}]" '
-        NR==1 && $0 ~ /^---/ { print; in_fm=1; next }
-        in_fm && $0 ~ /^---/ && !done { print tags; done=1; print; in_fm=0; next }
-        { print }
-      ' "$file" > "$tmp"
-    fi
+    # Insert kept lines before the closing ---
+    KEEPER_FM_LINES="$kept" awk '
+      NR==1 { print; in_fm=1; next }
+      in_fm && $0=="---" && !done {
+        n = split(ENVIRON["KEEPER_FM_LINES"], ls, "\n")
+        for (i = 1; i <= n; i++) print ls[i]
+        done=1
+      }
+      { print }
+    ' "$file" > "$tmp"
   else
     # No frontmatter: prepend frontmatter block preserving entire body
     {
-      printf -- '---\ntags: [%s]\n---\n\n' "$tags"
+      printf -- '---\n%s\n---\n\n' "$lines"
       cat "$file"
     } > "$tmp"
   fi
@@ -137,6 +152,9 @@ main() {
   done
 
   vault="$(_resolve_vault "$vault")"
+  local required
+  required="$(obsidian_config_value frontmatter_required "${CLAUDE_PLUGIN_ROOT:-${ROOT%/scripts}}" 2>/dev/null || true)"
+  [ -n "$required" ] || required="tags"
 
   case "$limit" in
     ''|*[!0-9]*|0)
@@ -145,21 +163,61 @@ main() {
       ;;
   esac
 
-  printf 'vaultkeeper-backfill: scanning for notes missing tags (mode=%s, limit=%s)\n' "$mode" "$limit"
+  printf 'vaultkeeper-backfill: scanning for notes missing frontmatter keys [%s] (mode=%s, limit=%s)\n' \
+    "$required" "$mode" "$limit"
 
   local gaps_found=0 updated=0 failed=0
-  local f rel missing tags reason prc tmp="" stage_dir="$vault"
+  local f rel missing missing_key fillable unfillable tags fdate lines summary reason prc tmp="" stage_dir="$vault"
   [ "$mode" = "dry-run" ] && stage_dir="${TMPDIR:-/tmp}"
   trap 'rm -f "${tmp:-}"; exit 130' INT
   trap 'rm -f "${tmp:-}"; exit 143' TERM
 
   while IFS= read -r f; do
-    missing="$(frontmatter_missing "$f" "tags")"
+    missing="$(frontmatter_missing "$f" "$required")"
     if [ -n "$missing" ]; then
       gaps_found=$(( gaps_found + 1 ))
+      # Split the gap into keys this script can fill (tags/date, with date only
+      # from a filename date — file timestamps are reset by sync tools and
+      # clones) and keys it cannot (reported, never guessed).
+      fillable=""
+      unfillable=""
+      for missing_key in $missing; do
+        case "$missing_key" in
+          tags) fillable="$fillable tags" ;;
+          date)
+            # Same rule as the keeper: an exact or slug-prefixed filename date.
+            case "$(basename "$f" .md)" in
+              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*)
+                fillable="$fillable date" ;;
+              *) unfillable="$unfillable date" ;;
+            esac
+            ;;
+          *) unfillable="$unfillable $missing_key" ;;
+        esac
+      done
+      if [ -z "$fillable" ]; then
+        printf '  [skip] %s (no fillable gap; unfilled keys:%s)\n' "${f#"$vault"/}" "$unfillable"
+        continue
+      fi
       if [ "$updated" -lt "$limit" ]; then
         rel="${f#"$vault"/}"
-        tags="$(_infer_tags "$vault" "$f")"
+        lines=""
+        case "$fillable" in *tags*)
+          tags="$(_infer_tags "$vault" "$f")"
+          lines="tags: [$tags]"
+          ;;
+        esac
+        case "$fillable" in *date*)
+          fdate="$(basename "$f" .md)"
+          fdate="${fdate:0:10}"
+          if [ -n "$lines" ]; then
+            lines="$lines
+date: $fdate"
+          else
+            lines="date: $fdate"
+          fi
+          ;;
+        esac
 
         # Both modes stage and verify the same patch, so dry-run reports [failed] for
         # exactly the notes --apply would refuse (#190). Only --apply swaps, and only
@@ -170,10 +228,10 @@ main() {
           continue
         }
         reason="frontmatter could not be patched"
-        if _patch_frontmatter "$f" "$tags" "$tmp"; then prc=0; else prc=$?; fi
+        if _patch_frontmatter "$f" "$lines" "$tmp"; then prc=0; else prc=$?; fi
         [ "$prc" -eq 3 ] && reason="unclosed frontmatter"
         if [ "$prc" -ne 0 ] \
-          || [ -n "$(frontmatter_missing "$tmp" "tags")" ] \
+          || [ -n "$(frontmatter_missing "$tmp" "$fillable")" ] \
           || { [ "$mode" = "apply" ] && {
                  ! touch -r "$f" "$tmp" \
                  || ! keeper_swap_or_clean "$tmp" "$f"; }; }; then
@@ -182,11 +240,13 @@ main() {
           failed=$(( failed + 1 ))
           continue
         fi
+        summary="$(printf '%s\n' "$lines" | awk 'NR>1 { printf "; " } { printf "%s", $0 }')"
+        [ -z "$unfillable" ] || summary="$summary; unfilled keys:$unfillable"
         if [ "$mode" = "dry-run" ]; then
           rm -f "$tmp"
-          printf '  [dry-run] %s -> tags: [%s]\n' "$rel" "$tags"
+          printf '  [dry-run] %s -> %s\n' "$rel" "$summary"
         else
-          printf '  [applied] %s -> tags: [%s] (mtime preserved)\n' "$rel" "$tags"
+          printf '  [applied] %s -> %s (mtime preserved)\n' "$rel" "$summary"
         fi
         updated=$(( updated + 1 ))
       fi
