@@ -573,9 +573,35 @@ cmp -s "$TMP/rule.md" "$V/Notes/2026-06-29-rule.md" || fail "keys were injected 
 #      not leak into the inferred date.
 bash "$KEEPER" insert --vault "$V" --target "Notes/bad-cal.md" --body-file "$TMP/bare.md" \
   --date 2026-13-45 2>/dev/null && fail "--date 2026-13-45 must fail"
+bash "$KEEPER" insert --vault "$V" --target "Notes/bad-cal2.md" --body-file "$TMP/bare.md" \
+  --date 2026-02-31 2>/dev/null && fail "--date 2026-02-31 must fail"
 OBSIDIAN_LOCAL_MD="$TMP/fm-cfg.md" bash "$KEEPER" insert --vault "$FMV" \
   --target "Notes/2026-01-01-[x].md" --body-file "$TMP/bare.md" >/dev/null
 grep -q '^date: 2026-01-01$' "$FMV/Notes/2026-01-01-[x].md" || fail "glob slug corrupted the inferred date"
+
+# I7m: a pending key whose note never reached disk retries after midnight as
+#      the same payload — the hash covers the caller's input, not the clock.
+printf '2026-06-29\n' > "$KEEPER_TEST_DAY"
+set +e
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" KEEPER_FAULT_INJECT=after_note \
+  bash "$KEEPER" insert --vault "$MV" --target "Notes/mid-lost.md" --body-file "$TMP/bare.md" \
+  --idempotency-key mid-lost-1 >/dev/null 2>&1
+set -e
+rm -f "$MV/Notes/mid-lost.md"
+printf '2026-06-30\n' > "$KEEPER_TEST_DAY"
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" bash "$KEEPER" insert --vault "$MV" \
+  --target "Notes/mid-lost.md" --body-file "$TMP/bare.md" --idempotency-key mid-lost-1 \
+  --format json >"$TMP/mid-lost.json" 2>/dev/null \
+  || fail "pending key retried after midnight must not conflict: $(cat "$TMP/mid-lost.json")"
+grep -q '^date: 2026-06-30$' "$MV/Notes/mid-lost.md" || fail "lost-note retry did not stage the retry date"
+
+# I7n: --recover accepts a note an older keeper wrote without staging (raw
+#      body), so an upgrade mid-insert does not wedge the record.
+mkdir -p "$V/Legacy"
+cp "$TMP/bare.md" "$V/Legacy/2026-06-29-legacy.md"
+bash "$KEEPER" insert --vault "$V" --target "Legacy/2026-06-29-legacy.md" --body-file "$TMP/bare.md" \
+  --recover >/dev/null 2>&1 || fail "--recover rejected a raw-body note from an older keeper"
+grep -qxF -- '- [[Legacy/2026-06-29-legacy]]' "$V/Legacy/INDEX.md" || fail "legacy recovery did not link the note"
 
 # I8: insert path-traversal guard
 bash "$KEEPER" insert --vault "$V" --target "../evil.md" --body-file "$TMP/note.md" 2>/dev/null && fail "insert path traversal must fail"

@@ -671,8 +671,20 @@ keeper_fm_valid_date() {
     [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
     *) return 1 ;;
   esac
-  case "${1:5:2}" in 0[1-9]|1[0-2]) : ;; *) return 1 ;; esac
-  case "${1:8:2}" in 0[1-9]|[12][0-9]|3[01]) : ;; *) return 1 ;; esac
+  local y=$((10#${1:0:4})) m=$((10#${1:5:2})) d=$((10#${1:8:2})) max
+  case "$m" in
+    1|3|5|7|8|10|12) max=31 ;;
+    4|6|9|11) max=30 ;;
+    2)
+      if [ $((y % 4)) -eq 0 ] && { [ $((y % 100)) -ne 0 ] || [ $((y % 400)) -eq 0 ]; }; then
+        max=29
+      else
+        max=28
+      fi
+      ;;
+    *) return 1 ;;
+  esac
+  [ "$d" -ge 1 ] && [ "$d" -le "$max" ]
 }
 
 # Comma-separated caller tags, each run through the same sanitizer as inferred
@@ -879,7 +891,7 @@ keeper_daily_link_locked() {
 
 _cmd_insert_locked() {
   local vault_abs="$1" target="$2" body_file="$3" title="$4" sldate="$5" recover="$6" daily_path="$7"
-  local payload_hash="$8" full folder idx tmp wrote_note=0 idem_rc=0
+  local payload_hash="$8" raw_body="${9:-$3}" full folder idx tmp wrote_note=0 idem_rc=0
   keeper_idempotency_begin "$vault_abs" "$payload_hash" || idem_rc=$?
   [ "$idem_rc" -ne 10 ] || return 0
   [ "$idem_rc" -eq 0 ] || return "$idem_rc"
@@ -894,7 +906,9 @@ _cmd_insert_locked() {
       keeper_conflict_locked "insert target already exists: $target"
       return 3
     fi
-    if [ ! -f "$full" ] || ! cmp -s "$body_file" "$full"; then
+    # A note written by a keeper that predates write-time staging holds the
+    # raw body; recovering it must not wedge on the frontmatter it lacks.
+    if [ ! -f "$full" ] || { ! cmp -s "$body_file" "$full" && ! cmp -s "$raw_body" "$full"; }; then
       keeper_conflict_locked "recovery target differs from the requested note: $target"
       return 3
     fi
@@ -945,7 +959,7 @@ _cmd_insert_locked() {
 
 cmd_insert() {
   local vault="" target="" body_file="" title="" sldate="" daily_path="Daily" recover=0 format="text"
-  local request_id="" idempotency_key="" tags_opt="" date_opt="" body_hash payload_hash staged_body="" staged_fm=""
+  local request_id="" idempotency_key="" tags_opt="" date_opt="" body_hash payload_hash staged_body="" staged_fm="" raw_body=""
   keeper_select_format "$@"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -1005,7 +1019,8 @@ $daily_path/$sldate.md"
   # The idempotency hash covers the caller's payload (raw body plus explicit
   # --tags/--date), not the staged body: staging can depend on the clock and the
   # config, which a same-key retry must not see as a different payload. Without
-  # overrides the fields match the pre-staging hash, so in-flight keys survive.
+  # overrides the fields match the pre-staging hash, so a key recorded by an
+  # older keeper still replays.
   payload_hash=""
   if [ -n "$idempotency_key" ]; then
     body_hash="$(sha256_of "$body_file")" || keeper_die "insert: could not hash body"
@@ -1018,6 +1033,7 @@ $daily_path/$sldate.md"
     [ -n "$payload_hash" ] || keeper_die "insert: could not hash idempotency payload"
   fi
 
+  raw_body="$body_file"
   # Staging runs on recovery too, reading a date already stored at the target,
   # so the recovery byte-compare matches what the original attempt wrote.
   keeper_stage_frontmatter "$body_file" "$target" "$tags_opt" "$date_opt" "$vault_abs/$target" \
@@ -1028,7 +1044,7 @@ $daily_path/$sldate.md"
   local rc=0
   KEEPER_OUTCOME_EMITTED=0
   keeper_with_lock "$vault_abs" _cmd_insert_locked \
-    "$vault_abs" "$target" "$body_file" "$title" "$sldate" "$recover" "$daily_path" "$payload_hash" || rc=$?
+    "$vault_abs" "$target" "$body_file" "$title" "$sldate" "$recover" "$daily_path" "$payload_hash" "$raw_body" || rc=$?
   if [ "$rc" -ne 0 ] && [ "$KEEPER_OUTCOME_EMITTED" = 0 ]; then
     printf 'keeper: insert failed before an outcome was produced\n' >&2
     KEEPER_ERROR_CODE=WRITE_FAILED
