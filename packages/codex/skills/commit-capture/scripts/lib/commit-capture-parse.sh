@@ -97,8 +97,10 @@ EOF
 # CC_GIT_C_DIR and CC_CD_TARGET to where git would have run.
 CC_GIT_C_DIR=""
 CC_CD_TARGET=""
+CC_GH_PR_MERGE=0
+CC_GH_PR_NUM=""
 cc_invokes_commit() {
-  local segments seg word args assign flag found=0
+  local segments seg word args assign flag found=0 gh_args gh_rest
   CC_GIT_C_DIR=""
   CC_CD_TARGET=""
   segments="$(cc_strip_heredoc_bodies "$1")"
@@ -170,6 +172,48 @@ cc_invokes_commit() {
         continue
         ;;
       git) ;;
+      gh)
+        # `gh pr merge` is its own capture kind, not a git invocation: the merge
+        # commit is created on GitHub's side and may never exist locally, so the
+        # HEAD-comparison and reflog gates cannot see it (issue #308). Flag it
+        # and let the hook branch to the gh path.
+        gh_args="$args"
+        while :; do
+          case "$gh_args" in
+            -*) cc_take_token "$gh_args"; gh_args="$CC_REST" ;;
+            *) break ;;
+          esac
+          [ -n "$gh_args" ] || break
+        done
+        case "$gh_args" in
+          pr*)
+            cc_take_token "$gh_args"
+            gh_args="$CC_REST"
+            case "$gh_args" in
+              merge|merge' '*)
+                CC_GH_PR_MERGE=1
+                # Optional PR number: `gh pr merge 123`. Flags (—squash,
+                # --delete-branch, -r/-R owner/repo) are skipped, not numbers.
+                cc_take_token "${gh_args#merge}"
+                gh_rest="$CC_TOKEN"
+                while :; do
+                  case "$gh_rest" in
+                    -*) cc_take_token "$gh_rest"; gh_rest="$CC_REST"
+                        [ -n "$gh_rest" ] || break
+                        cc_take_token "$gh_rest"; gh_rest="$CC_REST"
+                        ;;
+                    [0-9]*) CC_GH_PR_NUM="$gh_rest"; break ;;
+                    *) break ;;
+                  esac
+                done
+                found=1
+                break
+                ;;
+            esac
+            ;;
+        esac
+        continue
+        ;;
       *) continue ;;
     esac
     [ -n "$args" ] || continue
