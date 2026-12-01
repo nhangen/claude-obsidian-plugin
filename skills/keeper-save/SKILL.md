@@ -24,10 +24,9 @@ local procedure below. No vault mount, local keeper, watcher, or librarian write
   the filename from title; do not send `target`. Verify the advertised schema
   before translating a caller's exact target. The keeper fills required
   frontmatter the payload lacks (tags from the folder, date from a filename
-  date) per the vault's `frontmatter_required`; pass `type`, `links`, `date`,
-  or `tags` only when the caller asked for them. Existing frontmatter keys are
-  never replaced or duplicated, even by `date`/`tags`; an ignored value is
-  reported in the outcome's `warnings`.
+  date) per the vault's `frontmatter_required`; pass `type` or `links` only
+  when the caller asked for them. Existing frontmatter keys are never replaced
+  or duplicated.
   Pass `session_link_date` only when requested.
 - APPEND uses `obsidian_daily_append`: body becomes `content`, target becomes
   `target_path`, or pass `date` without `target_path`; preserve `section`,

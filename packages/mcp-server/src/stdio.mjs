@@ -746,7 +746,7 @@ async function executeKeeperWrite(args, bodyContent, signal, fallback, timeoutMs
 
 // Exported for tests: the error detail it rejects with is not part of the MCP
 // result, so only an in-process call can check it.
-export async function keeperSave({ title, body, folder_hint, type, links, session_link_date, date, tags, idempotency_key, request_id }, vaultPath, signal, dailyPath) {
+export async function keeperSave({ title, body, folder_hint, type, links, session_link_date, idempotency_key, request_id }, vaultPath, signal, dailyPath) {
   const target = normalizedKeeperSaveTarget(title, folder_hint);
   if (!target) throw codedError("PATH_INVALID", "keeper save target is invalid");
   const { cleanTitle, targetFolder, targetPath, affectedPaths } = target;
@@ -768,8 +768,6 @@ export async function keeperSave({ title, body, folder_hint, type, links, sessio
     if (!dailyPath) throw codedError("CONFIG_INVALID", "session_link_date requires a configured daily_path");
     args.push("--session-link-date", session_link_date, "--daily-path", dailyPath);
   }
-  if (date) args.push("--date", date);
-  if (tags && tags.length > 0) args.push("--tags", tags.join(", "));
   return executeKeeperWrite(
     args,
     formattedBody,
@@ -1046,8 +1044,6 @@ const nonBlankText = (max) => z.string().trim().min(1).max(max).regex(/\S/);
 const searchInput = z.strictObject({ query: nonBlankText(240) });
 const metadataInput = z.strictObject({ repository: nonBlankText(maxRepositoryPathCharacters) });
 const safeText = (max) => z.string().max(max).regex(/^[^\u0000-\u001F\u007F]*$/);
-// Tags travel to the keeper as one comma-joined list rendered into "tags: [...]".
-const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007F]*$/);
 const noteTitle = z.string().trim().min(1).max(240).regex(/^[^\/\\\u0000-\u001F\u007F]*$/);
 const safeFolder = z.string().trim().min(1).max(1024).regex(/^(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+(?:\/(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+)*$/);
 const keeperSaveInput = z.strictObject({
@@ -1057,8 +1053,6 @@ const keeperSaveInput = z.strictObject({
   folder_hint: safeText(1024).trim().min(1),
   type: safeText(100).optional(),
   links: z.array(safeText(2048)).max(20).optional(),
-  date: calendarDate("date").optional(),
-  tags: z.array(tagText).max(20).optional(),
   session_link_date: calendarDate("session_link_date").optional(),
   idempotency_key: z.string().min(1).max(240).regex(/^[A-Za-z0-9._:-]+$/).optional(),
   request_id: z.string().min(1).max(240).regex(/^[A-Za-z0-9._:-]+$/).optional(),
@@ -1158,7 +1152,7 @@ export function createServer({ supportedProtocolVersions = protocolVersions, sco
     "obsidian_keeper_save",
     {
       title: "Save Obsidian note",
-      description: "Save a structured note to the Obsidian vault. Required frontmatter (per the vault's frontmatter_required config) is filled in when the payload lacks it: tags from the target folder, date from a filename date or the write date. Explicit date/tags fill keys the body does not already set; a key the body sets wins, and the ignored value is returned as a warning.",
+      description: "Save a structured note to the Obsidian vault.",
       inputSchema: advertisedInputSchema(keeperSaveAdvertisedInput),
       outputSchema: writeOutput,
       annotations: keeperSaveAnnotations,
