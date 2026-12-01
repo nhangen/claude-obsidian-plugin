@@ -4,6 +4,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "${ROOT_DIR}/scripts/lib/frontmatter.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/vk-backfill-XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
+# frontmatter_required defaults to tags unless a case sets OBSIDIAN_LOCAL_MD.
+export XDG_CONFIG_HOME="$TMP/cfg"
 
 V="$TMP/vault"
 mkdir -p "$V/Inbox" "$V/Projects/Awesome Motive"
@@ -179,5 +181,23 @@ RO_OUT="$("$SCRIPT" --vault "$RO" --dry-run 2>&1)" || RO_RC=$?
 chmod 755 "$RO"
 [ "$RO_RC" -eq 0 ] || fail "dry-run failed on a read-only vault (rc=$RO_RC): $RO_OUT"
 grep -qF "[dry-run] ro.md" <<<"$RO_OUT" || fail "dry-run did not preview the read-only vault's note: $RO_OUT"
+
+# 10. frontmatter_required drives the backfill: date is filled from an exact
+#     or slug-prefixed filename date, existing tags are never replaced, and a
+#     key it cannot fill is reported on the applied line instead of dropped.
+RV="$TMP/reqvault"; mkdir -p "$RV/Projects/nh"
+printf -- '---\nfrontmatter_required: tags date type\nvault_path: %s\n---\n' "$RV" > "$TMP/req-cfg.md"
+printf '# Slug\n\nbody\n' > "$RV/Projects/nh/2026-01-05-slug.md"
+printf -- '---\ntags: [mine]\n---\n\nbody\n' > "$RV/Projects/nh/2026-01-06.md"
+REQ_OUT="$(OBSIDIAN_LOCAL_MD="$TMP/req-cfg.md" "$SCRIPT" --vault "$RV" --apply 2>&1)"
+SF="$RV/Projects/nh/2026-01-05-slug.md"
+grep -q '^date: 2026-01-05$' "$SF" || fail "slug-prefixed filename date not filled: $(cat "$SF")"
+grep -q '^tags: \[projects, nh\]$' "$SF" || fail "required tags not filled on the slug note"
+grep -qF '[applied] Projects/nh/2026-01-05-slug.md -> tags: [projects, nh]; date: 2026-01-05; unfilled keys: type' <<<"$REQ_OUT" \
+  || fail "applied line did not join keys with '; ' or omitted the unfilled key: $REQ_OUT"
+KF="$RV/Projects/nh/2026-01-06.md"
+grep -q '^tags: \[mine\]$' "$KF" || fail "existing tags were replaced: $(cat "$KF")"
+[ "$(grep -c '^tags:' "$KF")" = 1 ] || fail "existing tags were duplicated"
+grep -q '^date: 2026-01-06$' "$KF" || fail "date not filled next to existing tags"
 
 echo "PASS: vaultkeeper-backfill-frontmatter"

@@ -167,7 +167,7 @@ main() {
     "$required" "$mode" "$limit"
 
   local gaps_found=0 updated=0 failed=0
-  local f rel missing missing_key fillable unfillable tags fdate lines reason prc tmp="" stage_dir="$vault"
+  local f rel missing missing_key fillable unfillable tags fdate lines summary reason prc tmp="" stage_dir="$vault"
   [ "$mode" = "dry-run" ] && stage_dir="${TMPDIR:-/tmp}"
   trap 'rm -f "${tmp:-}"; exit 130' INT
   trap 'rm -f "${tmp:-}"; exit 143' TERM
@@ -185,8 +185,10 @@ main() {
         case "$missing_key" in
           tags) fillable="$fillable tags" ;;
           date)
+            # Same rule as the keeper: an exact or slug-prefixed filename date.
             case "$(basename "$f" .md)" in
-              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) fillable="$fillable date" ;;
+              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*)
+                fillable="$fillable date" ;;
               *) unfillable="$unfillable date" ;;
             esac
             ;;
@@ -206,11 +208,13 @@ main() {
           ;;
         esac
         case "$fillable" in *date*)
+          fdate="$(basename "$f" .md)"
+          fdate="${fdate:0:10}"
           if [ -n "$lines" ]; then
             lines="$lines
-date: $(basename "$f" .md)"
+date: $fdate"
           else
-            lines="date: $(basename "$f" .md)"
+            lines="date: $fdate"
           fi
           ;;
         esac
@@ -236,11 +240,13 @@ date: $(basename "$f" .md)"
           failed=$(( failed + 1 ))
           continue
         fi
+        summary="$(printf '%s\n' "$lines" | awk 'NR>1 { printf "; " } { printf "%s", $0 }')"
+        [ -z "$unfillable" ] || summary="$summary; unfilled keys:$unfillable"
         if [ "$mode" = "dry-run" ]; then
           rm -f "$tmp"
-          printf '  [dry-run] %s -> %s\n' "$rel" "$(printf '%s' "$lines" | paste -sd'; ' -)"
+          printf '  [dry-run] %s -> %s\n' "$rel" "$summary"
         else
-          printf '  [applied] %s -> %s (mtime preserved)\n' "$rel" "$(printf '%s' "$lines" | paste -sd'; ' -)"
+          printf '  [applied] %s -> %s (mtime preserved)\n' "$rel" "$summary"
         fi
         updated=$(( updated + 1 ))
       fi
