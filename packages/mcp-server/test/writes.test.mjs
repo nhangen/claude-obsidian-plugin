@@ -670,6 +670,17 @@ test("stdio write validation rejects unsafe replay guards and calendar dates bef
   assertZeroFootprint(badLinkDate, "invalid-keeper-request", "invalid-keeper-key");
   await assert.rejects(access(join(vaultPath, "Inbox", "Invalid linked date.md")));
 
+  for (const [id, tag] of [[51, "a, b"], [52, "a]"], [53, "[a"]]) {
+    const badTag = await call(id, "obsidian_keeper_save", {
+      title: `Invalid tag ${id}`, body: "must not save", resolved: true, folder_hint: "Inbox", tags: [tag],
+      request_id: `invalid-tag-request-${id}`, idempotency_key: `invalid-tag-key-${id}`,
+    });
+    assert.equal(badTag.result.isError, true, `tag ${JSON.stringify(tag)} must be rejected`);
+    assert.equal(JSON.parse(badTag.result.content[0].text).code, "INVALID_INPUT");
+    assertZeroFootprint(badTag, `invalid-tag-request-${id}`, `invalid-tag-key-${id}`);
+    await assert.rejects(access(join(vaultPath, "Inbox", `Invalid tag ${id}.md`)));
+  }
+
   const mutuallyExclusive = await call(6, "obsidian_daily_append", {
     content: "must not append", target_path: "Projects/diagnostic.md", date: "2026-09-22",
   });

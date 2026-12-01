@@ -127,7 +127,9 @@ error contract instead of leaking SDK validation text.
 optional `idempotency_key` and `request_id`. Required frontmatter the payload
 lacks is filled at write time per the vault's `frontmatter_required` config
 (tags inferred from the target folder, date from a filename date or the write
-date); existing frontmatter keys are never replaced. `folder_hint` is
+date); existing frontmatter keys are never replaced, including by
+`date`/`tags` (the ignored value comes back in `warnings`). Tags are
+sanitized to lowercase kebab-case and may not contain `,`, `[`, or `]`. `folder_hint` is
 the caller-resolved vault-relative target folder; this MCP adapter does not run
 librarian routing or deduplication. Streamable HTTP
 writes require `idempotency_key`; local stdio calls retain keyless compatibility.
