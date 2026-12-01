@@ -5,6 +5,8 @@ KEEPER="$ROOT_DIR/scripts/keeper"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/keeper-cli-XXXXXX")"; trap 'rm -rf "$TMP"' EXIT
 export XDG_STATE_HOME="$TMP/state"
+# Keep frontmatter_required at its default (tags) regardless of the host config.
+export XDG_CONFIG_HOME="$TMP/cfg"
 
 # A real vault has .obsidian at its root; vault_index_apply finds it to write
 # vault-root-relative link targets. Without it the fixture exercises a shape
@@ -455,8 +457,8 @@ bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-ovr.md" --body-fil
   --tags "custom-a, custom-b" >/dev/null
 OV="$V/Notes/2026-06-29-ovr.md"
 grep -q '^tags: \[custom-a, custom-b\]$' "$OV"    || fail "--tags override not written"
-grep -q '^date: 2025-01-02$' "$OV" \
-  && fail "--date must not be written when it is not a required key"
+grep -q '^date:' "$OV" \
+  && fail "date must not be filled when it is neither required nor passed"
 bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-ovr-dated.md" --body-file "$TMP/ovr.md" \
   --tags "custom-a" --date 2025-01-02 >/dev/null
 grep -q '^date: 2025-01-02$' "$V/Notes/2026-06-29-ovr-dated.md" \
@@ -464,9 +466,8 @@ grep -q '^date: 2025-01-02$' "$V/Notes/2026-06-29-ovr-dated.md" \
 bash "$KEEPER" insert --vault "$V" --target "Notes/bad-date.md" --body-file "$TMP/ovr.md" \
   --date "2025/01/02" 2>/dev/null && fail "malformed --date must fail"
 
-# I7e: an idempotency replay hashes the STAGED body — a same-key replay with
-#      the same payload is skipped, not a CONFLICT (injection happens before
-#      the body is hashed, so retries hash exactly what was stored).
+# I7e: a same-key replay of the same payload is skipped, not a CONFLICT, even
+#      though the stored note carries injected frontmatter the payload lacks.
 bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-fm.md" \
   --body-file "$TMP/bare.md" --idempotency-key fm-replay-1 >/dev/null
 bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-fm.md" \
@@ -482,6 +483,99 @@ OBSIDIAN_LOCAL_MD="$TMP/fm-cfg.md" bash "$KEEPER" insert \
 RF="$FMV/Projects/nh/2026-06-29-fm-req.md"
 grep -q '^tags: \[projects, nh\]$' "$RF"          || fail "config-required tags not filled"
 grep -q '^date: 2026-06-29$' "$RF"                || fail "config-required date not filled from filename"
+
+# I7e2: explicit --tags are part of the idempotency payload: the same key and
+#       body with different --tags is a conflict, not a skipped retry.
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-tags.md" \
+  --body-file "$TMP/bare.md" --tags a --idempotency-key fm-tags-1 >/dev/null
+set +e
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-idem-tags.md" \
+  --body-file "$TMP/bare.md" --tags b --idempotency-key fm-tags-1 --format json \
+  >"$TMP/idem-tags.json" 2>/dev/null
+IT_RC=$?
+set -e
+[ "$IT_RC" = 3 ] || fail "same key with different --tags must conflict; rc=$IT_RC"
+grep -q '"error_code":"IDEMPOTENCY_CONFLICT"' "$TMP/idem-tags.json" \
+  || fail "different --tags replay was not reported as an idempotency conflict"
+
+# I7g: a date filled from the write date survives a retry after midnight. With
+#      date required and no date in the filename, a same-key retry and a
+#      --recover on the next day must reuse the stored date, not restage today.
+SHIM="$TMP/shim"; mkdir -p "$SHIM"
+printf '#!/bin/sh\nif [ "$1" = "+%%Y-%%m-%%d" ]; then cat "$KEEPER_TEST_DAY"; exit 0; fi\nexec /bin/date "$@"\n' > "$SHIM/date"
+chmod +x "$SHIM/date"
+export KEEPER_TEST_DAY="$TMP/day"
+MV="$TMP/mid-vault"; mkdir -p "$MV/.obsidian"
+printf -- '---\nfrontmatter_required: tags date\nvault_path: %s\n---\n' "$MV" > "$TMP/mid-cfg.md"
+printf '2026-06-29\n' > "$KEEPER_TEST_DAY"
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" bash "$KEEPER" insert --vault "$MV" \
+  --target "Notes/midnight.md" --body-file "$TMP/bare.md" --idempotency-key mid-1 >/dev/null
+grep -q '^date: 2026-06-29$' "$MV/Notes/midnight.md" || fail "write-date fallback not filled"
+printf '2026-06-30\n' > "$KEEPER_TEST_DAY"
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" bash "$KEEPER" insert --vault "$MV" \
+  --target "Notes/midnight.md" --body-file "$TMP/bare.md" --idempotency-key mid-1 >/dev/null \
+  || fail "same-key retry after midnight must skip, not conflict"
+printf '2026-06-29\n' > "$KEEPER_TEST_DAY"
+set +e
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" KEEPER_FAULT_INJECT=after_note \
+  bash "$KEEPER" insert --vault "$MV" --target "Notes/mid-partial.md" --body-file "$TMP/bare.md" \
+  >/dev/null 2>&1
+set -e
+[ -f "$MV/Notes/mid-partial.md" ] || fail "fault fixture did not write the partial note"
+printf '2026-06-30\n' > "$KEEPER_TEST_DAY"
+PATH="$SHIM:$PATH" OBSIDIAN_LOCAL_MD="$TMP/mid-cfg.md" bash "$KEEPER" insert --vault "$MV" \
+  --target "Notes/mid-partial.md" --body-file "$TMP/bare.md" --recover >/dev/null 2>&1 \
+  || fail "--recover after midnight must match the stored note"
+grep -q '^date: 2026-06-29$' "$MV/Notes/mid-partial.md" || fail "recovery restaged the date"
+
+# I7h: only the frontmatter block counts as existing keys — a "tags:" line in
+#      the body must not stop the fill.
+printf -- '---\ntitle: t\n---\n\nprose\ntags: discussed later\n' > "$TMP/bodykey.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-bodykey.md" --body-file "$TMP/bodykey.md" >/dev/null
+[ "$(sed -n '3p' "$V/Notes/2026-06-29-bodykey.md")" = "tags: [notes]" ] \
+  || fail "a body line hid the missing tags key:"$'\n'"$(cat "$V/Notes/2026-06-29-bodykey.md")"
+
+# I7i: explicit --tags are sanitized like inferred tags — no injected keys,
+#      no broken list.
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-tagsan.md" --body-file "$TMP/bare.md" \
+  --tags $'Good One, a]\nstatus: pwned' >/dev/null
+TS="$V/Notes/2026-06-29-tagsan.md"
+grep -q '^status:' "$TS" && fail "--tags injected a frontmatter key"
+grep -q '^tags: \[good-one, astatus-pwned\]$' "$TS" || fail "--tags not sanitized:"$'\n'"$(cat "$TS")"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-tagnone.md" --body-file "$TMP/bare.md" \
+  --tags ' , ]' 2>/dev/null && fail "--tags with no usable tag must fail"
+
+# I7j: when the body already sets a key, it wins over --tags/--date, and the
+#      ignored value is reported rather than dropped silently.
+printf -- '---\ntags: [old]\n---\n\nbody\n' > "$TMP/hastags.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-hastags.md" --body-file "$TMP/hastags.md" \
+  --tags new --format json >"$TMP/hastags.json" 2>/dev/null
+grep -q '^tags: \[old\]$' "$V/Notes/2026-06-29-hastags.md" || fail "body-authored tags were replaced"
+grep -q '^tags: \[new\]$' "$V/Notes/2026-06-29-hastags.md" && fail "--tags duplicated an existing key"
+grep -q '"warnings":\[[^]]*--tags ignored' "$TMP/hastags.json" || fail "ignored --tags was not reported"
+
+# I7k: frontmatter the tick cannot read (CRLF, unclosed) passes through with a
+#      warning instead of a silent commit.
+printf -- '---\r\ntitle: x\r\n---\r\n\r\nbody\r\n' > "$TMP/crlf.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-crlf.md" --body-file "$TMP/crlf.md" \
+  --format json >"$TMP/crlf.json" 2>/dev/null
+cmp -s "$TMP/crlf.md" "$V/Notes/2026-06-29-crlf.md" || fail "CRLF body was rewritten"
+grep -q '"warnings":\[[^]]*CRLF' "$TMP/crlf.json" || fail "CRLF frontmatter passed through silently"
+printf -- '---\ntitle: x\nbody without close\n' > "$TMP/open.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-open.md" --body-file "$TMP/open.md" \
+  --format json >"$TMP/open.json" 2>/dev/null
+grep -q '"warnings":\[[^]]*unclosed' "$TMP/open.json" || fail "unclosed frontmatter passed through silently"
+printf -- '----\nrule\n---\nmore\n' > "$TMP/rule.md"
+bash "$KEEPER" insert --vault "$V" --target "Notes/2026-06-29-rule.md" --body-file "$TMP/rule.md" >/dev/null 2>&1
+cmp -s "$TMP/rule.md" "$V/Notes/2026-06-29-rule.md" || fail "keys were injected into a ---- rule"
+
+# I7l: --date must be a real calendar date; a glob character in the slug does
+#      not leak into the inferred date.
+bash "$KEEPER" insert --vault "$V" --target "Notes/bad-cal.md" --body-file "$TMP/bare.md" \
+  --date 2026-13-45 2>/dev/null && fail "--date 2026-13-45 must fail"
+OBSIDIAN_LOCAL_MD="$TMP/fm-cfg.md" bash "$KEEPER" insert --vault "$FMV" \
+  --target "Notes/2026-01-01-[x].md" --body-file "$TMP/bare.md" >/dev/null
+grep -q '^date: 2026-01-01$' "$FMV/Notes/2026-01-01-[x].md" || fail "glob slug corrupted the inferred date"
 
 # I8: insert path-traversal guard
 bash "$KEEPER" insert --vault "$V" --target "../evil.md" --body-file "$TMP/note.md" 2>/dev/null && fail "insert path traversal must fail"

@@ -633,7 +633,8 @@ keeper_fm_sanitize_tag() {
 }
 
 # Tags inferred from the target's folder path. Same rules as the backfill
-# script's _infer_tags so a keeper-written note and a backfilled one agree.
+# script's _infer_tags so a keeper-written note and a backfilled one agree
+# (the date rule is shared too: filename YYYY-MM-DD or YYYY-MM-DD-slug).
 # Iterates segments with case-splitting, not unquoted expansions: the keeper
 # must run clean under zsh, which does not word-split parameters by default.
 keeper_fm_infer_tags() {
@@ -665,61 +666,114 @@ keeper_fm_infer_tags() {
   printf '%s' "$tags"
 }
 
-keeper_fm_infer_date() {
-  local target="$1" base
-  base="$(basename "$target" .md)"
-  case "$base" in
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) printf '%s' "$base" ;;
-    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*) printf '%s' "${base%${base#????-??-??}}" ;;
-    *) printf '%s' "$(date +%Y-%m-%d)" ;;
+keeper_fm_valid_date() {
+  case "$1" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
+    *) return 1 ;;
   esac
+  case "${1:5:2}" in 0[1-9]|1[0-2]) : ;; *) return 1 ;; esac
+  case "${1:8:2}" in 0[1-9]|[12][0-9]|3[01]) : ;; *) return 1 ;; esac
 }
 
-# Stage body_file's final form: caller-provided keys are preserved, and any
-# required key the keeper can infer (tags from the target folder, date from a
-# filename date or the write date) is added when missing. Keys the keeper
-# cannot infer are left to the caller or the backfill. Always writes the
-# staged body to a temp file and echoes its path; the caller must remove it.
-# An unclosed frontmatter block is a malformed body — passed through verbatim
-# rather than rewritten.
-keeper_stage_frontmatter() {
-  local body_file="$1" target="$2" tags_arg="${3:-}" date_arg="${4:-}"
-  local first_line="" required rest key keys_have tags date out closing \
-    has_key missing_keys="" wanted="" fill_tags=0 fill_date=0
+# Comma-separated caller tags, each run through the same sanitizer as inferred
+# tags: raw values reach YAML inside "tags: [...]", where a newline, "]" or ","
+# would add keys, break the list, or split one tag into two.
+keeper_fm_clean_tags() {
+  local rest="$1" part s out=""
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *,*) part="${rest%%,*}"; rest="${rest#*,}" ;;
+      *)   part="$rest"; rest="" ;;
+    esac
+    s="$(keeper_fm_sanitize_tag "$part")"
+    if [ -n "$s" ]; then
+      out="${out:+$out, }$s"
+    fi
+  done
+  printf '%s' "$out"
+}
 
+# The write-date fallback comes after the date an earlier attempt already
+# stored at the target: a retry or --recover after midnight must stage the same
+# bytes the first attempt wrote, or the recovery byte-compare fails for good.
+keeper_fm_infer_date() {
+  local target="$1" existing="${2:-}" base prior=""
+  base="$(basename "$target" .md)"
+  case "$base" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]|[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]-*)
+      printf '%s' "${base:0:10}"
+      return 0
+      ;;
+  esac
+  if [ -n "$existing" ] && [ -f "$existing" ] && [ ! -L "$existing" ]; then
+    prior="$(awk 'NR==1 && $0!="---" { exit } NR==1 { next } $0=="---" { exit } { print }' "$existing" \
+      | sed -n 's/^date: *\([0-9]\{4\}-[0-9][0-9]-[0-9][0-9]\) *$/\1/p' | head -n 1)"
+  fi
+  if [ -n "$prior" ]; then
+    printf '%s' "$prior"
+  else
+    date +%Y-%m-%d
+  fi
+}
+
+# Top-level keys inside the frontmatter block only, the same rule as
+# lib/frontmatter.sh frontmatter_keys (the tick's reader). Inlined because the
+# packaged keeper copies do not vendor lib/frontmatter.sh.
+keeper_fm_block_keys() {
+  awk '
+    NR==1 && $0!="---" { exit }
+    NR==1 { infm=1; next }
+    infm && $0=="---" { exit }
+    infm { print }
+  ' "$1" | sed -n 's/^\([A-Za-z0-9_-]\{1,\}\):.*$/\1/p'
+}
+
+keeper_fm_warn() {
+  KEEPER_WARNINGS="${KEEPER_WARNINGS:+$KEEPER_WARNINGS
+}$1"
+  printf 'keeper: warning: %s\n' "$1" >&2
+}
+
+# Stage body_file's final form into a temp file named by KEEPER_STAGED_FM (set
+# as a global, not echoed, so warnings raised here reach the outcome); the
+# caller must remove it. Keys the note already carries win over --tags/--date
+# and are never duplicated or replaced; an ignored explicit value is reported
+# as a warning. Any other required key the keeper can infer is added. A body
+# whose frontmatter is unclosed or not delimited by a bare "---" line (CRLF
+# included) is passed through verbatim with a warning: the tick's reader
+# (frontmatter_block) would not see keys injected into it.
+keeper_stage_frontmatter() {
+  local body_file="$1" target="$2" tags_arg="${3:-}" date_arg="${4:-}" existing="${5:-}"
+  local first_line="" required rest key keys_have="" tags date out closing \
+    missing_keys="" fill_tags=0 fill_date=0
+
+  KEEPER_STAGED_FM=""
   out="$(mktemp "${TMPDIR:-/tmp}/keeper-fm-XXXXXX")" || return 1
   IFS= read -r first_line < "$body_file" 2>/dev/null || first_line=""
 
   required="$(obsidian_config_value frontmatter_required "$KEEPER_DIR" 2>/dev/null || true)"
   [ -n "$required" ] || required="tags"
 
-  tags="$tags_arg"
-  if [ -z "$tags" ]; then
-    tags="$(keeper_fm_infer_tags "$target")" || { rm -f "$out"; return 1; }
-  fi
-  date="$date_arg"
-  if [ -z "$date" ]; then
-    date="$(keeper_fm_infer_date "$target")"
-  fi
-
   case "$first_line" in
-    ---*)
+    ---)
       closing="$(awk 'NR>1 && $0=="---" { print NR; exit }' "$body_file")"
       if [ -z "$closing" ]; then
+        keeper_fm_warn "frontmatter is unclosed; required keys were not filled in $target"
         cat "$body_file" > "$out" || { rm -f "$out"; return 1; }
-        printf '%s\n' "$out"
+        KEEPER_STAGED_FM="$out"
         return 0
       fi
-      keys_have="$(sed -n 's/^\([A-Za-z0-9_-]\{1,\}\):.*$/\1/p' "$body_file" | sort -u)"
+      keys_have="$(keeper_fm_block_keys "$body_file" | sort -u)"
       ;;
-    *) keys_have="" ;;
+    ---*)
+      keeper_fm_warn "frontmatter opener is not a bare --- line (CRLF?); required keys were not filled in $target"
+      cat "$body_file" > "$out" || { rm -f "$out"; return 1; }
+      KEEPER_STAGED_FM="$out"
+      return 0
+      ;;
   esac
 
   # zsh-safe key iteration (same case-splitting pattern as tag inference).
-  # Wanted keys: explicit caller overrides (--tags/--date) always, plus
-  # required keys the note lacks. Keys the note already carries are never
-  # duplicated or replaced.
-  missing_keys=""
   rest="$required"
   while [ -n "$rest" ]; do
     case "$rest" in
@@ -732,37 +786,41 @@ keeper_stage_frontmatter() {
       missing_keys="${missing_keys:+$missing_keys }$key"
     fi
   done
+  case " $missing_keys " in *" tags "*) fill_tags=1 ;; esac
+  case " $missing_keys " in *" date "*) fill_date=1 ;; esac
 
-  wanted="$missing_keys"
-  if [ -n "$tags_arg" ]; then wanted="tags $wanted"; fi
-  if [ -n "$date_arg" ]; then wanted="date $wanted"; fi
-  rest="$wanted"
-  while [ -n "$rest" ]; do
-    case "$rest" in
-      *\ *)
-        key="${rest%% *}"; rest="${rest#* }" ;;
-      *) key="$rest"; rest="" ;;
-    esac
-    if [ -n "$keys_have" ] && printf '%s\n' "$keys_have" | grep -qxF "$key"; then
-      continue
-    fi
-    if [ "$key" = "tags" ]; then
+  if [ -n "$tags_arg" ]; then
+    if printf '%s\n' "$keys_have" | grep -qxF tags; then
+      keeper_fm_warn "--tags ignored: $target already sets tags"
+    else
       fill_tags=1
-    elif [ "$key" = "date" ]; then
+    fi
+  fi
+  if [ -n "$date_arg" ]; then
+    if printf '%s\n' "$keys_have" | grep -qxF date; then
+      keeper_fm_warn "--date ignored: $target already sets date"
+    else
       fill_date=1
     fi
-  done
+  fi
+
   if [ "$fill_tags" != 1 ] && [ "$fill_date" != 1 ]; then
     cat "$body_file" > "$out" || { rm -f "$out"; return 1; }
-    printf '%s\n' "$out"
+    KEEPER_STAGED_FM="$out"
     return 0
   fi
 
   local lines="" line
   if [ "$fill_tags" = 1 ]; then
+    tags="$tags_arg"
+    if [ -z "$tags" ]; then
+      tags="$(keeper_fm_infer_tags "$target")" || { rm -f "$out"; return 1; }
+    fi
     lines="tags: [$tags]"
   fi
   if [ "$fill_date" = 1 ]; then
+    date="$date_arg"
+    [ -n "$date" ] || date="$(keeper_fm_infer_date "$target" "$existing")"
     line="date: $date"
     if [ -n "$lines" ]; then
       lines="$lines
@@ -772,24 +830,21 @@ $line"
     fi
   fi
 
-  case "$first_line" in
-    ---*)
-      KEEPER_FM_LINES="$lines" awk '
-        NR==1 { print; in_fm=1; next }
-        in_fm && $0=="---" && !done {
-          n = split(ENVIRON["KEEPER_FM_LINES"], ls, "\n")
-          for (i = 1; i <= n; i++) print ls[i]
-          done=1
-        }
-        { print }
-      ' "$body_file" > "$out" || { rm -f "$out"; return 1; }
-      ;;
-    *)
-      { printf -- '---\n%s\n---\n\n' "$lines"; cat "$body_file"; } > "$out" \
-        || { rm -f "$out"; return 1; }
-      ;;
-  esac
-  printf '%s\n' "$out"
+  if [ "$first_line" = "---" ]; then
+    KEEPER_FM_LINES="$lines" awk '
+      NR==1 { print; in_fm=1; next }
+      in_fm && $0=="---" && !done {
+        n = split(ENVIRON["KEEPER_FM_LINES"], ls, "\n")
+        for (i = 1; i <= n; i++) print ls[i]
+        done=1
+      }
+      { print }
+    ' "$body_file" > "$out" || { rm -f "$out"; return 1; }
+  else
+    { printf -- '---\n%s\n---\n\n' "$lines"; cat "$body_file"; } > "$out" \
+      || { rm -f "$out"; return 1; }
+  fi
+  KEEPER_STAGED_FM="$out"
 }
 
 # write a pre-resolved new note + INDEX link (+ optional daily Session Links).
@@ -929,11 +984,13 @@ $daily_path/$sldate.md"
   case "$request_id" in '') : ;; *[!A-Za-z0-9._:-]*) KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: invalid --request-id" ;; esac
   case "$idempotency_key" in '') : ;; *[!A-Za-z0-9._:-]*) KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: invalid --idempotency-key" ;; esac
   [ "$format" = "$KEEPER_FORMAT" ] || keeper_die "insert: invalid format"
-  if [ -n "$date_opt" ]; then
-    case "$date_opt" in
-      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) : ;;
-      *) keeper_die "insert: --date must be YYYY-MM-DD: $date_opt" ;;
-    esac
+  if [ -n "$date_opt" ] && ! keeper_fm_valid_date "$date_opt"; then
+    KEEPER_ERROR_CODE=INVALID_INPUT
+    keeper_die "insert: --date must be a calendar date YYYY-MM-DD: $date_opt"
+  fi
+  if [ -n "$tags_opt" ]; then
+    tags_opt="$(keeper_fm_clean_tags "$tags_opt")"
+    [ -n "$tags_opt" ] || { KEEPER_ERROR_CODE=INVALID_INPUT; keeper_die "insert: --tags has no usable tag"; }
   fi
   if [ -n "$sldate" ]; then
     case "$sldate" in
@@ -945,20 +1002,29 @@ $daily_path/$sldate.md"
 
   [ -n "$title" ] || title="$(basename "$target" .md)"
 
-  # Fill required frontmatter before hashing so retries hash what was stored.
-  # Staging runs on recovery too: the stored note carries the injected block,
-  # so the recovery byte-compare only matches when the payload is staged the
-  # same way the original attempt staged it.
-  staged_fm="$(keeper_stage_frontmatter "$body_file" "$target" "$tags_opt" "$date_opt")" \
-    || keeper_die "insert: could not stage frontmatter"
-  body_file="$staged_fm"
-
+  # The idempotency hash covers the caller's payload (raw body plus explicit
+  # --tags/--date), not the staged body: staging can depend on the clock and the
+  # config, which a same-key retry must not see as a different payload. Without
+  # overrides the fields match the pre-staging hash, so in-flight keys survive.
   payload_hash=""
   if [ -n "$idempotency_key" ]; then
     body_hash="$(sha256_of "$body_file")" || keeper_die "insert: could not hash body"
-    payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash")" \
-      || keeper_die "insert: could not hash idempotency payload"
+    if [ -n "$tags_opt" ] || [ -n "$date_opt" ]; then
+      payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash" \
+        "tags=$tags_opt" "date=$date_opt")"
+    else
+      payload_hash="$(keeper_sha256_fields insert "$target" "$title" "$sldate" "$daily_path" "$body_hash")"
+    fi
+    [ -n "$payload_hash" ] || keeper_die "insert: could not hash idempotency payload"
   fi
+
+  # Staging runs on recovery too, reading a date already stored at the target,
+  # so the recovery byte-compare matches what the original attempt wrote.
+  keeper_stage_frontmatter "$body_file" "$target" "$tags_opt" "$date_opt" "$vault_abs/$target" \
+    || keeper_die "insert: could not stage frontmatter"
+  staged_fm="$KEEPER_STAGED_FM"
+  body_file="$staged_fm"
+
   local rc=0
   KEEPER_OUTCOME_EMITTED=0
   keeper_with_lock "$vault_abs" _cmd_insert_locked \
