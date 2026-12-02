@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# Exercises the gh pr merge capture path (issue #308).
+#
+# A PR merge is born on GitHub's side: the local HEAD may not move during the
+# call, the merge sha may never exist locally, and GitHub authors the commit
+# under its own committer email — so the HEAD-comparison gate, the reflog
+# provenance filter (#72) and the committer-identity check all reject it. The
+# gh path therefore trusts gh for state, merge sha, merger identity, title and
+# URL, and must never touch the reflog or HEAD logic. Each case below names
+# which gate it is about. The fixture reproduces what production sees: HEAD
+# does not move during the call, and the reflog does not contain the merge sha,
+# so a mutant that bypasses the mergedBy gate, re-enables the HEAD-equality
+# gate, or consults the reflog fails the suite instead of passing it.
+#
+# Both binaries are stubbed: git so no real repository is needed, gh so the PR
+# state is controlled exactly. Every gh call is traced, so negative cases can
+# assert which question gh was never asked — silence alone cannot distinguish
+# a correct skip from a hook that died on line one.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.."
+SCRIPT="${ROOT_DIR}/scripts/commit-capture.sh"
+BIN_DIR=""
+STATE_HOME=""
+CFG_FILE=""
+VAULT_DIR=""
+REPO_DIR=""
+TRACE_FILE=""
+PR_JSON_FILE=""
+
+fail() {
+  printf 'FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+cleanup() {
+  [ -n "$BIN_DIR" ] && rm -rf "$BIN_DIR"
+  [ -n "$STATE_HOME" ] && rm -rf "$STATE_HOME"
+  [ -n "$CFG_FILE" ] && rm -f "$CFG_FILE"
+  [ -n "$VAULT_DIR" ] && rm -rf "$VAULT_DIR"
+  [ -n "$REPO_DIR" ] && rm -rf "$REPO_DIR"
+  [ -n "$TRACE_FILE" ] && rm -f "$TRACE_FILE"
+  [ -n "$PR_JSON_FILE" ] && rm -f "$PR_JSON_FILE"
+  return 0
+}
+trap cleanup EXIT
+
+MERGE_SHA="aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899"
+OTHER_SHA="1122334455667788990011223344556677889900112233445566778899001122"
+
+# A real directory: the gh path cds into the resolved repo dir before calling
+# gh, so unlike the git-only paths this one needs the directory to exist.
+REPO_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-gh-repo-XXXXXX")"
+TRACE_FILE="$(mktemp "${TMPDIR:-/tmp}/cc-gh-trace-XXXXXX")"
+
+BIN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-gh-bin-XXXXXX")"
+
+# The PR JSON the gh stub answers with is rewritten per case.
+PR_JSON_FILE="$(mktemp "${TMPDIR:-/tmp}/cc-gh-json-XXXXXX")"
+LOCAL_HEAD="0123456789abcdef0123456789abcdef01234567"
+
+cat > "${BIN_DIR}/gh" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "gh \$*" >> "${TRACE_FILE}"
+case "\$*" in
+  "pr view "*)
+    if [ -n "\${GH_STUB_VIEW_FAIL:-}" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
+    cat "${PR_JSON_FILE}" ;;
+  "api user --jq .login")
+    if [ -n "\${GH_STUB_USER_FAIL:-}" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
+    printf 'mergeuser\n' ;;
+  *) exit 99 ;;
+esac
+STUB
+chmod +x "${BIN_DIR}/gh"
+
+cat > "${BIN_DIR}/git" <<STUB
+#!/usr/bin/env bash
+# Real git accepts -C <dir> before the subcommand and strips it before dispatch;
+# the hook records the -C value, so the argv must match the stripped form.
+if [ "\$1" = "-C" ]; then shift 2; fi
+printf '%s\n' "git \$*" >> "${TRACE_FILE}"
+case "\$*" in
+  "rev-parse --show-toplevel") echo "${REPO_DIR}" ;;
+  "rev-parse --git-common-dir") echo "${REPO_DIR}/.git" ;;
+  "rev-parse HEAD") echo ${LOCAL_HEAD} ;;
+  "reflog show --format=%H %gs") echo "${LOCAL_HEAD} commit: unrelated local work" ;;
+  *) echo "unexpected git argv: \$*" >&2; exit 99 ;;
+esac
+STUB
+chmod +x "${BIN_DIR}/git"
+
+STATE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/cc-gh-state-XXXXXX")"
+CFG_FILE="$(mktemp "${TMPDIR:-/tmp}/cc-gh-config-XXXXXX")"
+VAULT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-gh-vault-XXXXXX")"
+printf -- '---\nvault_path: %s\n---\n' "$VAULT_DIR" > "$CFG_FILE"
+
+# Merged by the gh account on this machine, squash merge of PR 123.
+write_pr() {
+  local state="$1" sha="$2" who="$3"
+  local url="${4-https://github.com/nhangen/claude-obsidian-plugin/pull/123}" nfiles="${5:-0}"
+  python3 - "$PR_JSON_FILE" "$state" "$sha" "$who" "$url" "$nfiles" <<'PY'
+import json, sys
+path, state, sha, who, url, nfiles = sys.argv[1:]
+merge_commit = {"oid": sha} if sha != "null" else None
+merged_by = {"login": who} if who != "null" else None
+files = [{"name": "scripts/keeper-core"}, {"name": "tests/x.sh"}]
+if int(nfiles):
+    files = [{"name": f"f{i}.txt"} for i in range(int(nfiles))]
+json.dump({
+    "number": 123,
+    "state": state,
+    "mergeCommit": merge_commit,
+    "mergedBy": merged_by,
+    "url": url,
+    "title": "Test title for #123",
+    "baseRefName": "master",
+    "files": files,
+}, open(path, "w"))
+PY
+}
+
+# The post-hook only captures when the PreToolUse sibling left a snapshot for
+# this exact payload; seed one whose root matches the stub's toplevel and whose
+# sha is the stub's HEAD, because a gh pr merge leaves the local tip unmoved.
+seed_snapshot() {
+  local payload="$1"
+  local key
+  key="$(
+    . "${ROOT_DIR}/scripts/lib/commit-capture-parse.sh"
+    cc_snapshot_key "$payload"
+  )"
+  rm -rf "${STATE_HOME:?}/claude-obsidian"
+  : > "$TRACE_FILE"
+  mkdir -p "${STATE_HOME}/claude-obsidian/pre-commit-head"
+  printf 'sha=%s\nroot=%s\nintent=\n' "$LOCAL_HEAD" "$REPO_DIR" \
+    > "${STATE_HOME}/claude-obsidian/pre-commit-head/${key}"
+}
+
+run_hook() {
+  local payload="$1"
+  seed_snapshot "$payload"
+  printf '%s' "$payload" | PATH="${BIN_DIR}:$PATH" OBSIDIAN_LOCAL_MD="$CFG_FILE" \
+    XDG_STATE_HOME="$STATE_HOME" bash "$SCRIPT" 2>/dev/null || true
+}
+
+processing_left() {
+  find "${STATE_HOME}/claude-obsidian/pre-commit-processing" -type f 2>/dev/null | grep -q .
+}
+
+terminal_has() {
+  grep -rqF "$1" "${STATE_HOME}/claude-obsidian/pre-commit-terminal" 2>/dev/null
+}
+
+run_hook_stderr() {
+  local payload="$1" err
+  seed_snapshot "$payload"
+  err="$(mktemp)"
+  printf '%s' "$payload" | PATH="${BIN_DIR}:$PATH" OBSIDIAN_LOCAL_MD="$CFG_FILE" \
+    XDG_STATE_HOME="$STATE_HOME" bash "$SCRIPT" 2>"$err" >/dev/null
+  [ -s "$err" ] && { local e; e="$(cat "$err")"; rm -f "$err"; fail "hook wrote to stderr: $e"; }
+  rm -f "$err"
+}
+
+gh_asked() { grep -qxF "gh $1" "$TRACE_FILE"; }
+gh_not_asked() { ! grep -qxF "gh $1" "$TRACE_FILE"; }
+
+MERGE_CMD='{"tool_input":{"command":"gh pr merge 123 --squash --delete-branch"},"tool_response":{}}'
+MERGE_CMD_NO_NUM='{"tool_input":{"command":"gh pr merge --squash"},"tool_response":{}}'
+
+# --- 1. a self-merged PR is captured ------------------------------------------
+write_pr MERGED "$MERGE_SHA" mergeuser
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"hash=$MERGE_SHA"*) : ;;
+  *) fail "self-merged PR not captured"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in
+  *ticket=123*) : ;;
+  *) fail "merge capture lost the PR number as ticket"$'\n'"got: $OUT" ;;
+esac
+case "$OUT" in
+  *org_repo=nhangen/claude-obsidian-plugin*) : ;;
+  *) fail "org_repo must come from the PR URL, not the remote or directory"$'\n'"got: $OUT" ;;
+esac
+case "$OUT" in
+  *"msg=PR #123 merged: Test title for #123"*) : ;;
+  *) fail "merge capture lost the PR title as msg"$'\n'"got: $OUT" ;;
+esac
+case "$OUT" in
+  *"files=scripts/keeper-core,tests/x.sh"*) : ;;
+  *) fail "merge capture lost the changed files"$'\n'"got: $OUT" ;;
+esac
+gh_asked "pr view 123 --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
+  || fail "the gh path never asked gh for the PR state"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+gh_asked "api user --jq .login" \
+  || fail "the gh path never attributed the merge to the gh account"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+grep -q '^git reflog' "$TRACE_FILE" \
+  && fail "the gh path read the reflog"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# --- 2. a merge not landed yet (queued, pending checks) is not captured -------
+write_pr OPEN "null" "null"
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"not captured — PR #123: merge not landed"*) : ;;
+  *) fail "queued merge was captured or misreported"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in
+  *hash=*) fail "a queued merge produced a capture record" ;;
+esac
+
+# --- 3. someone else's merge is not captured ----------------------------------
+write_pr MERGED "$OTHER_SHA" someonelse
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"not captured — PR #123 was merged by someonelse"*) : ;;
+  *) fail "another user's merge was captured or misreported"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in
+  *hash=*) fail "another user's merge produced a capture record" ;;
+esac
+
+# --- 4. no PR number: gh resolves the current branch's PR ---------------------
+write_pr MERGED "$MERGE_SHA" mergeuser
+OUT="$(run_hook "$MERGE_CMD_NO_NUM")"
+case "$OUT" in
+  *"hash=$MERGE_SHA"*) : ;;
+  *) fail "gh pr merge without a number not captured"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+gh_asked "pr view --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
+  || fail "numberless gh pr merge never asked gh for the current PR"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# --- 5. non-merge gh calls stay silent ---------------------------------------
+write_pr MERGED "$MERGE_SHA" mergeuser
+OUT="$(run_hook '{"tool_input":{"command":"gh pr list"},"tool_response":{}}')"
+[ -z "$OUT" ] || fail "gh pr list produced output: $OUT"
+gh_not_asked "pr view" \
+  || fail "gh pr list reached the gh pr view path"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# --- 6. silent paths are clean exits, not crashes -----------------------------
+write_pr OPEN "null" "null"
+run_hook_stderr "$MERGE_CMD"
+grep -qxF "gh pr view 123 --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" "$TRACE_FILE" \
+  || fail "the stderr case never reached the gh path"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# --- 7. the PR selector is found wherever it sits, and --repo is forwarded ----
+# A bare `gh pr view` resolves the *current branch's* PR, so a selector the
+# parser misses can attribute a different merged PR to this call.
+PV_JSON="--json number,state,mergeCommit,mergedBy,url,title,baseRefName,files"
+selector_case() {
+  local cmd="$1" want="$2"
+  write_pr MERGED "$MERGE_SHA" mergeuser
+  OUT="$(run_hook "{\"tool_input\":{\"command\":\"$cmd\"},\"tool_response\":{}}")"
+  gh_asked "pr view $want $PV_JSON" \
+    || fail "\`$cmd\` did not ask gh about the PR it merged (want: pr view $want)"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+  case "$OUT" in
+    *"hash=$MERGE_SHA"*) : ;;
+    *) fail "\`$cmd\` was not captured"$'\n'"got: ${OUT:-<empty>}" ;;
+  esac
+}
+selector_case "gh pr merge --squash 123" "123"
+selector_case "gh pr merge --squash --delete-branch 123" "123"
+selector_case "gh pr merge --subject release 123" "123"
+selector_case "gh pr merge -R o/r 123" "123 --repo o/r"
+selector_case "gh pr merge --repo o/r 123 --squash" "123 --repo o/r"
+selector_case "gh pr merge 12 -R other/repo" "12 --repo other/repo"
+selector_case "gh pr merge https://github.com/o/r/pull/123" "https://github.com/o/r/pull/123"
+selector_case "gh pr merge my-branch --squash" "my-branch"
+selector_case "gh -R o/r pr merge 123" "123 --repo o/r"
+selector_case "gh --repo=o/r pr merge 9" "9 --repo o/r"
+selector_case "gh pr merge -Ro/r 5" "5 --repo o/r"
+selector_case "gh pr merge 7 --repo=o/r" "7 --repo o/r"
+selector_case "gh pr -R o/r merge 9" "9 --repo o/r"
+
+# --- 8. decided non-captures archive the snapshot; lost captures retain it ----
+# A queued or foreign merge is a definite "nothing to capture", so leaving the
+# snapshot behind would surface as an unresolved commit forever.
+write_pr OPEN "null" "null"
+run_hook "$MERGE_CMD" >/dev/null
+processing_left && fail "a queued merge left its snapshot as unresolved commit evidence"
+terminal_has gh_merge_not_captured || fail "a queued merge was not archived as a decided non-capture"
+write_pr MERGED "$OTHER_SHA" someonelse
+run_hook "$MERGE_CMD" >/dev/null
+processing_left && fail "a foreign merge left its snapshot as unresolved commit evidence"
+write_pr CLOSED "$OTHER_SHA" mergeuser
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"not captured — PR #123: merge not landed yet (state: CLOSED)"*) : ;;
+  *) fail "a closed PR with a merge sha was not rejected"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+
+# --- 9. gh failures say why, and keep the evidence ----------------------------
+write_pr MERGED "$MERGE_SHA" mergeuser
+OUT="$(GH_STUB_VIEW_FAIL=1 run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"could not read PR state via gh"*"HTTP 401"*) : ;;
+  *) fail "a failed gh pr view did not report gh's reason"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+processing_left || fail "a failed gh pr view discarded the evidence of a possibly missed capture"
+OUT="$(GH_STUB_USER_FAIL=1 run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"gh api user failed"*"HTTP 401"*) : ;;
+  *) fail "a failed gh api user did not report gh's reason"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *hash=*) fail "an unattributed merge was captured" ;; esac
+
+# --- 10. a response without a PR url is unusable, not filed under local/ ------
+write_pr MERGED "$MERGE_SHA" mergeuser ""
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"gh pr view returned no usable PR data"*) : ;;
+  *) fail "a PR with no url was not rejected"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *hash=*) fail "a PR with no url produced a capture record" ;; esac
+
+# --- 10b. a merge sha that is not a full hash is not captured ----------------
+write_pr MERGED abcdef12 mergeuser
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"gh returned a malformed merge sha"*) : ;;
+  *) fail "a short merge sha was not rejected"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *hash=*) fail "a short merge sha produced a capture record" ;; esac
+
+# --- 11. the file list is capped at 40 ----------------------------------------
+write_pr MERGED "$MERGE_SHA" mergeuser "https://github.com/nhangen/claude-obsidian-plugin/pull/123" 45
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"f39.txt"*) : ;;
+  *) fail "the 40th file is missing from the capture"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *"f40.txt"*) fail "the file list was not capped at 40" ;; esac
+
+# --- 12. a git commit and a gh pr merge in one call ---------------------------
+# The git path owns the commit; the merge is reported, never silently dropped.
+write_pr MERGED "$MERGE_SHA" mergeuser
+for cmd in "git commit -m x && gh pr merge 123" "gh pr merge 123 && git commit -m x"; do
+  OUT="$(run_hook "{\"tool_input\":{\"command\":\"$cmd\"},\"tool_response\":{}}")"
+  case "$OUT" in
+    *"not captured — gh pr merge is in the same call as a git commit"*) : ;;
+    *) fail "\`$cmd\` dropped the merge without a message"$'\n'"got: ${OUT:-<empty>}" ;;
+  esac
+  gh_not_asked "pr view 123 $PV_JSON" || fail "\`$cmd\` took the gh path instead of the git path"
+done
+
+printf 'ok   commit-capture-gh-merge.sh (gh pr merge capture: attribution, queued, foreign merges)\n'

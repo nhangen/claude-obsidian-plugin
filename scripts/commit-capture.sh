@@ -83,6 +83,9 @@ COMMAND_LINE="$(cc_json_value "$INPUT" '"command"')"
 PAYLOAD_CWD="$(cc_json_value "$INPUT" '"cwd"')"
 
 cc_invokes_commit "$COMMAND_LINE" || exit 0
+if [ "$CC_GH_MIXED" = 1 ]; then
+  say "not captured — gh pr merge is in the same call as a git commit; run it on its own to capture the merge"
+fi
 
 # Which repo? The commit may have been made in a worktree via
 # `cd <worktree> && git commit`, which is this project's documented workflow, so
@@ -159,6 +162,147 @@ case "$SNAP_STATE" in
     ;;
 esac
 
+# --- gh pr merge: the merge commit is born on GitHub's side (#308) ---
+#
+# Three gates already reject a PR merge, and each for a reason that still holds
+# on the git paths:
+#   - cc_invokes_commit whitelisted git's verbs only, so `gh pr merge` never
+#     even reached the gates;
+#   - the HEAD-comparison design compares local tips, but `gh pr merge` moves
+#     the remote's tip, not the local one;
+#   - the reflog provenance filter rejects Fast-forward entries (#72: never
+#     capture commits that arrived over the wire) — and a self-authored PR
+#     merge is locally indistinguishable from a teammate's push.
+# So `gh pr merge` gets its own path that trusts gh for the facts: state, merge
+# sha, who merged it, title, URL. It must never touch the reflog or the local
+# HEAD logic, or the #72 invariant silently dies.
+CC_GH_MODE=""
+CC_GH_SHA=""
+CC_GH_MSG=""
+CC_GH_FILES=""
+CC_GH_BRANCH=""
+CC_GH_NUM=""
+if [ "$CC_GH_PR_MERGE" = 1 ]; then
+  CC_GH_MODE=1
+  GH_TMP="$(mktemp "${TMPDIR:-/tmp}/cc-gh-XXXXXX")"
+  trap 'rm -f "${GH_TMP:-}" "${GH_TMP:-}.sh" "${GH_TMP:-}.err"; cc_deliver' EXIT
+  gh_reason() {
+    local line
+    line="$(head -n 1 "${GH_TMP}.err" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-160)"
+    [ -z "$line" ] || printf ' (gh: %s)' "$line"
+  }
+  # A queued or foreign merge is a decided non-capture, and no git commit ran in
+  # this call (a mixed command takes the git path), so the snapshot is not
+  # evidence of a missed commit. Archive it as a terminal outcome rather than
+  # leave it to surface as an unresolved commit. A gh failure is not decided:
+  # those exits keep the evidence.
+  gh_decided_skip() {
+    say "$1"
+    if [ -n "$PROCESSING_FILE" ] && ! python3 - "$SCRIPT_DIR" "$PROCESSING_FILE" "$1" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import sys
+
+try:
+    scripts, path, reason = sys.argv[1:]
+    owner = runpy.run_path(str(Path(scripts) / "lib/capture-owner.py"))
+    path = Path(path)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor) as stream:
+        snapshot = stream.read(1048577)
+    if len(snapshot.encode()) > 1048576:
+        raise ValueError("invalid snapshot")
+    terminal = owner["directory"](owner["root"]() / "pre-commit-terminal")
+    key = path.name + "-" + hashlib.sha256(snapshot.encode()).hexdigest()
+    owner["write"](terminal / (key + ".json"), dict(
+        status="gh_merge_not_captured", reason=reason, snapshot=snapshot))
+    path.unlink()
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+    then
+      say "not captured: could not archive the gh pr merge snapshot; inspect retained capture evidence"
+    fi
+    exit 0
+  }
+  if ! command -v gh >/dev/null 2>&1; then
+    say "not captured — gh not found on PATH for the gh pr merge path"
+    exit 0
+  fi
+  PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_SEL:+"$CC_GH_PR_SEL"} \
+    ${CC_GH_PR_REPO:+--repo "$CC_GH_PR_REPO"} \
+    --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
+  if [ -z "$PR_JSON" ] || ! printf '%s' "$PR_JSON" > "$GH_TMP"; then
+    say "not captured — could not read PR state via gh for the gh pr merge path$(gh_reason)"
+    exit 0
+  fi
+  # The parse below is fail-closed: it writes the file only when gh's JSON
+  # carries the fields the capture needs, and shlex.quote keeps every gh-provided
+  # value (title included — the commit author does not control it here, but a PR
+  # title is still free text) a single shell token.
+  if ! python3 - "$GH_TMP" <<'PY' > "${GH_TMP}.sh"
+import json, shlex, sys
+try:
+    data = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    sys.exit(0)
+def text(value):
+    return value if isinstance(value, str) else ""
+state = text(data.get("state"))
+sha = text((data.get("mergeCommit") or {}).get("oid"))
+who = text((data.get("mergedBy") or {}).get("login"))
+url = text(data.get("url"))
+title = text(data.get("title"))
+branch = text(data.get("baseRefName"))
+number = data.get("number")
+files = [text(f.get("name")) for f in (data.get("files") or [])]
+files = [f for f in files if f][:40]
+if not isinstance(number, int) or number <= 0:
+    sys.exit(0)
+if "/pull/" not in url or not branch:
+    sys.exit(0)
+lines = [
+    f"CC_GH_NUM={shlex.quote(str(number))}",
+    f"CC_GH_SHA={shlex.quote(sha)}",
+    f"CC_GH_MSG={shlex.quote(f'PR #{number} merged: {title}' if title else f'PR #{number} merged')}",
+    f"CC_GH_FILES={shlex.quote(','.join(files))}",
+    f"CC_GH_BRANCH={shlex.quote(branch)}",
+    f"CC_GH_URL={shlex.quote(url)}",
+    f"CC_GH_STATE={shlex.quote(state)}",
+    f"CC_GH_MERGED_BY={shlex.quote(who)}",
+]
+print("\n".join(lines))
+PY
+  then
+    say "not captured — could not parse gh pr view output"
+    exit 0
+  fi
+  if [ ! -s "${GH_TMP}.sh" ]; then
+    say "not captured — gh pr view returned no usable PR data"
+    exit 0
+  fi
+  # shellcheck disable=SC1090
+  . "${GH_TMP}.sh"
+  if [ "$CC_GH_STATE" != "MERGED" ] || [ -z "$CC_GH_SHA" ]; then
+    gh_decided_skip "not captured — PR #${CC_GH_NUM}: merge not landed yet (state: ${CC_GH_STATE:-unknown})"
+  fi
+  GH_USER="$(cd "$REPO_DIR" 2>/dev/null && gh api user --jq .login 2>"${GH_TMP}.err")" || GH_USER=""
+  if [ -z "$GH_USER" ]; then
+    say "not captured — could not attribute PR #${CC_GH_NUM}: gh api user failed$(gh_reason)"
+    exit 0
+  fi
+  if [ "$CC_GH_MERGED_BY" != "$GH_USER" ]; then
+    gh_decided_skip "not captured — PR #${CC_GH_NUM} was merged by ${CC_GH_MERGED_BY:-someone else}, not the gh account on this machine"
+  fi
+fi
+
 FULL_SHA=$(GIT rev-parse HEAD 2>/dev/null) || exit 0
 case "$FULL_SHA" in
   *[!0-9a-f]*|'') exit 0 ;;
@@ -166,8 +310,9 @@ esac
 
 # The gate: the tip moved during this call. A commit that was rejected, aborted,
 # dry-run, short-circuited by `false &&`, or found nothing to commit leaves HEAD
-# exactly where the snapshot found it.
-if [ "$HEAD_BEFORE" = "$FULL_SHA" ]; then
+# exactly where the snapshot found it. The gh pr merge path skips it entirely:
+# its commit landed on the remote, so the local tip proves nothing either way.
+if [ -z "$CC_GH_MODE" ] && [ "$HEAD_BEFORE" = "$FULL_SHA" ]; then
   if [ "$SNAP_STATE" = trusted ] && [ -n "$PROCESSING_FILE" ]; then
     if ! python3 - "$SCRIPT_DIR" "$PROCESSING_FILE" "$REPO_ROOT" "$HEAD_BEFORE" <<'PY'
 import hashlib
@@ -233,7 +378,7 @@ fi
 # no output on any stream). It is kept only for the blind case below, where there is
 # no before-image to reason from.
 RANGE_BASE=""
-if [ "$SNAP_STATE" = "trusted" ] && [ "$HEAD_BEFORE" != "none" ]; then
+if [ -z "$CC_GH_MODE" ] && [ "$SNAP_STATE" = "trusted" ] && [ "$HEAD_BEFORE" != "none" ]; then
   # An amend or a reset-then-commit makes the old tip a sibling, not an ancestor,
   # so its parent is what has to be reachable.
   if GIT merge-base --is-ancestor "$HEAD_BEFORE" "$FULL_SHA" >/dev/null 2>&1; then
@@ -260,35 +405,45 @@ if [ "$SNAP_STATE" = "trusted" ] && [ "$HEAD_BEFORE" != "none" ]; then
 fi
 
 COMMIT_RECENT_WINDOW="${OBSIDIAN_COMMIT_RECENT_WINDOW:-120}"
-HEAD_CT=$(GIT log -1 --format=%ct 2>/dev/null) || exit 0
-case "$HEAD_CT" in
-  *[!0-9]*|'') exit 0 ;;
-esac
-NOW_CT=$(date +%s)
-AGE=$(( NOW_CT - HEAD_CT ))
+if [ -z "$CC_GH_MODE" ]; then
+  HEAD_CT=$(GIT log -1 --format=%ct 2>/dev/null) || exit 0
+  case "$HEAD_CT" in
+    *[!0-9]*|'') exit 0 ;;
+  esac
+  NOW_CT=$(date +%s)
+  AGE=$(( NOW_CT - HEAD_CT ))
+fi
 # A HEAD dated in the future is not evidence a commit just happened — clock skew or
 # a script-set GIT_COMMITTER_DATE would otherwise qualify until real time caught up.
 # Allow a few seconds for jitter. The upper bound applies only to the blind case:
 # with no before-image, freshness is the only thing separating this repo's brand-new
-# first commit from history that was already there.
-if [ "$AGE" -lt -5 ]; then
+# first commit from history that was already there. The gh path set no AGE and
+# needs none of this: gh's mergedAt is the authority, and the mergedBy identity
+# gate already answered "whose merge is this".
+if [ -z "$CC_GH_MODE" ] && [ "$AGE" -lt -5 ]; then
   exit 0
 fi
-if [ "$SNAP_STATE" = "blind" ] && [ "$AGE" -gt "$COMMIT_RECENT_WINDOW" ]; then
+if [ -z "$CC_GH_MODE" ] && [ "$SNAP_STATE" = "blind" ] && [ "$AGE" -gt "$COMMIT_RECENT_WINDOW" ]; then
   exit 0
 fi
 
 # --- Extract git metadata ---
 
-HASH="$FULL_SHA"
+# The gh path's commit landed on the remote; the local tip is unrelated.
+if [ -n "$CC_GH_MODE" ]; then
+  HASH="$CC_GH_SHA"
+  SHAS="$CC_GH_SHA"
+else
+  HASH="$FULL_SHA"
 
-# Which commits did this call make? Oldest first, so appending the records to a
-# daily note reads in the order the work happened. Without a trusted before-image
-# there is no range to walk and the tip is all we can claim.
-SHAS="$FULL_SHA"
-if [ -n "$RANGE_BASE" ]; then
-  RANGE_LIST=$(GIT rev-list --reverse "${RANGE_BASE}..${FULL_SHA}" 2>/dev/null) || RANGE_LIST=""
-  [ -z "$RANGE_LIST" ] || SHAS="$RANGE_LIST"
+  # Which commits did this call make? Oldest first, so appending the records to a
+  # daily note reads in the order the work happened. Without a trusted before-image
+  # there is no range to walk and the tip is all we can claim.
+  SHAS="$FULL_SHA"
+  if [ -n "$RANGE_BASE" ]; then
+    RANGE_LIST=$(GIT rev-list --reverse "${RANGE_BASE}..${FULL_SHA}" 2>/dev/null) || RANGE_LIST=""
+    [ -z "$RANGE_LIST" ] || SHAS="$RANGE_LIST"
+  fi
 fi
 # Which of those did this repo actually create? The committer check above catches a
 # teammate's commit, but not your own commit pushed from another machine — same
@@ -324,8 +479,14 @@ EOF
 }
 # No reflog at all (core.logAllRefUpdates off, the bare-repo default) means no
 # evidence either way, and absent evidence is not evidence of a pull — capture.
-REFLOG=$(GIT reflog show --format='%H %gs' 2>/dev/null) || REFLOG=""
-if [ -n "$REFLOG" ]; then
+# The gh path never consults the reflog: its provenance answer is the mergedBy
+# identity gate, and a PR merge arrives locally as a Fast-forward that #72
+# deliberately rejects.
+REFLOG=""
+if [ -z "$CC_GH_MODE" ]; then
+  REFLOG=$(GIT reflog show --format='%H %gs' 2>/dev/null) || REFLOG=""
+fi
+if [ -z "$CC_GH_MODE" ] && [ -n "$REFLOG" ]; then
   OURS=""
   for SHA_ONE in $SHAS; do
     if cc_is_ours "$SHA_ONE"; then
@@ -380,8 +541,13 @@ scrub_field() {
   printf '%s' "$s"
 }
 
-BRANCH=$(GIT rev-parse --abbrev-ref HEAD 2>/dev/null) || BRANCH="unknown"
-BRANCH="$(scrub_field "$BRANCH")"
+# The gh path names the base branch, not whatever the local repo has checked out.
+if [ -n "$CC_GH_MODE" ]; then
+  BRANCH="$(scrub_field "$CC_GH_BRANCH")"
+else
+  BRANCH=$(GIT rev-parse --abbrev-ref HEAD 2>/dev/null) || BRANCH="unknown"
+  BRANCH="$(scrub_field "$BRANCH")"
+fi
 
 # The subject and the file list are per commit; everything else below (branch,
 # org_repo, vault_path, the clock) is a property of the call and is shared.
@@ -397,7 +563,17 @@ cc_files_for() {
   printf '%s' "$raw" | tr '\n' ',' | sed 's/,$//'
 }
 
-REMOTE=$(GIT remote get-url origin 2>/dev/null) || REMOTE="local"
+# The gh path takes repository identity from the PR URL — gh is the authority
+# there (#308), and the audit required it: cc_find_repo_dir does not parse gh's
+# --repo flag or a PR URL argument, and a clone directory name proves nothing.
+if [ -n "$CC_GH_MODE" ]; then
+  REMOTE="${CC_GH_URL%/pull/*}"
+  case "$REMOTE" in
+    "$CC_GH_URL") REMOTE="local" ;;
+  esac
+else
+  REMOTE=$(GIT remote get-url origin 2>/dev/null) || REMOTE="local"
+fi
 # In a worktree the toplevel is the worktree directory, so its basename is
 # `obsidian-i82` or `wp-content-pr7100-slug` rather than the repository. That name
 # reaches a note's `tags:` and its H1, and PR work happens in worktrees by
@@ -473,6 +649,11 @@ while [ -n "$REMAINING" ]; do
       ;;
   esac
 done
+# The PR number is a stronger ticket than the branch name scan found: it is the
+# identifier the merge actually consumed.
+if [ -n "$CC_GH_MODE" ]; then
+  TICKET="$CC_GH_NUM"
+fi
 
 # --- Resolve vault_path from obsidian.local.md ---
 # Inline this in the hook output so the skill doesn't have to Read the config
@@ -540,8 +721,23 @@ fi
 # One record per commit this call made, oldest first. The skill reads each line
 # independently, so several records from one invocation need no new contract.
 for SHA_ONE in $SHAS; do
-  ONE_HASH=$(GIT rev-parse --verify "$SHA_ONE^{commit}" 2>/dev/null) || continue
-  ONE_MSG=$(GIT log -1 --pretty=format:'%s' "$SHA_ONE" 2>/dev/null) || ONE_MSG=""
+  # The gh path's merge sha may exist only on the remote — `git rev-parse`
+  # would skip it and silently drop the capture. gh already verified the sha
+  # via its JSON (a 40/64-char oid), so shape is the gate there.
+  if [ -n "$CC_GH_MODE" ]; then
+    if [[ "$SHA_ONE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+      ONE_HASH="$SHA_ONE"
+    else
+      say "not captured — PR #${CC_GH_NUM}: gh returned a malformed merge sha"
+      continue
+    fi
+    ONE_MSG="$CC_GH_MSG"
+    ONE_FILES="$(scrub_field "$CC_GH_FILES")"
+  else
+    ONE_HASH=$(GIT rev-parse --verify "$SHA_ONE^{commit}" 2>/dev/null) || continue
+    ONE_MSG=$(GIT log -1 --pretty=format:'%s' "$SHA_ONE" 2>/dev/null) || ONE_MSG=""
+    ONE_FILES="$(scrub_field "$(cc_files_for "$SHA_ONE")")"
+  fi
   COMMIT_TARGET="Projects/Development/$ORG_REPO/$TODAY.md"
   case "$ORG_REPO" in
     altamira2/mtf-builder|altamira2_mtf-builder|local/mtf-builder)
@@ -553,7 +749,7 @@ for SHA_ONE in $SHAS; do
     exit 0
   fi
   say "$(printf 'hash=%s | branch=%s | files=%s | org_repo=%s | repo_name=%s | ticket=%s | date=%s | time=%s | vault_path=%s | msg=%s' \
-    "$ONE_HASH" "$BRANCH" "$(scrub_field "$(cc_files_for "$SHA_ONE")")" "$ORG_REPO" "$REPO_NAME" \
+    "$ONE_HASH" "$BRANCH" "$ONE_FILES" "$ORG_REPO" "$REPO_NAME" \
     "$TICKET" "$TODAY" "$NOW" "$VAULT_PATH" "$(scrub_field "$ONE_MSG")")"
 done
 [ -z "$PROCESSING_FILE" ] || rm -f "$PROCESSING_FILE"
