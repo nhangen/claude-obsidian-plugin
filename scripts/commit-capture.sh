@@ -83,6 +83,9 @@ COMMAND_LINE="$(cc_json_value "$INPUT" '"command"')"
 PAYLOAD_CWD="$(cc_json_value "$INPUT" '"cwd"')"
 
 cc_invokes_commit "$COMMAND_LINE" || exit 0
+if [ "$CC_GH_MIXED" = 1 ]; then
+  say "not captured — gh pr merge ran in the same call as a git commit; run it on its own to capture the merge"
+fi
 
 # Which repo? The commit may have been made in a worktree via
 # `cd <worktree> && git commit`, which is this project's documented workflow, so
@@ -182,15 +185,62 @@ CC_GH_NUM=""
 if [ "$CC_GH_PR_MERGE" = 1 ]; then
   CC_GH_MODE=1
   GH_TMP="$(mktemp "${TMPDIR:-/tmp}/cc-gh-XXXXXX")"
-  trap 'rm -f "${GH_TMP:-}" "${GH_TMP:-}.sh"; cc_deliver' EXIT
+  trap 'rm -f "${GH_TMP:-}" "${GH_TMP:-}.sh" "${GH_TMP:-}.err"; cc_deliver' EXIT
+  gh_reason() {
+    local line
+    line="$(head -n 1 "${GH_TMP}.err" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-160)"
+    [ -z "$line" ] || printf ' (gh: %s)' "$line"
+  }
+  # A queued or foreign merge is a decided non-capture, and no git commit ran in
+  # this call (a mixed command takes the git path), so the snapshot is not
+  # evidence of a missed commit. Archive it as a terminal outcome rather than
+  # leave it to surface as an unresolved commit. A gh failure is not decided:
+  # those exits keep the evidence.
+  gh_decided_skip() {
+    say "$1"
+    if [ -n "$PROCESSING_FILE" ] && ! python3 - "$SCRIPT_DIR" "$PROCESSING_FILE" "$1" <<'PY'
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import sys
+
+try:
+    scripts, path, reason = sys.argv[1:]
+    owner = runpy.run_path(str(Path(scripts) / "lib/capture-owner.py"))
+    path = Path(path)
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor) as stream:
+        snapshot = stream.read(1048577)
+    if len(snapshot.encode()) > 1048576:
+        raise ValueError("invalid snapshot")
+    terminal = owner["directory"](owner["root"]() / "pre-commit-terminal")
+    key = path.name + "-" + hashlib.sha256(snapshot.encode()).hexdigest()
+    owner["write"](terminal / (key + ".json"), dict(
+        status="gh_merge_not_captured", reason=reason, snapshot=snapshot))
+    path.unlink()
+    descriptor = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+except (OSError, ValueError):
+    sys.exit(1)
+PY
+    then
+      say "not captured: could not archive the gh pr merge snapshot; inspect retained capture evidence"
+    fi
+    exit 0
+  }
   if ! command -v gh >/dev/null 2>&1; then
     say "not captured — gh not found on PATH for the gh pr merge path"
     exit 0
   fi
-  PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_NUM:+"$CC_GH_PR_NUM"} \
-    --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>/dev/null)" || PR_JSON=""
+  PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_SEL:+"$CC_GH_PR_SEL"} \
+    ${CC_GH_PR_REPO:+--repo "$CC_GH_PR_REPO"} \
+    --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
   if [ -z "$PR_JSON" ] || ! printf '%s' "$PR_JSON" > "$GH_TMP"; then
-    say "not captured — could not read PR state via gh for the gh pr merge path"
+    say "not captured — could not read PR state via gh for the gh pr merge path$(gh_reason)"
     exit 0
   fi
   # The parse below is fail-closed: it writes the file only when gh's JSON
@@ -216,6 +266,8 @@ files = [text(f.get("name")) for f in (data.get("files") or [])]
 files = [f for f in files if f][:40]
 if not isinstance(number, int) or number <= 0:
     sys.exit(0)
+if "/pull/" not in url or not branch:
+    sys.exit(0)
 lines = [
     f"CC_GH_NUM={shlex.quote(str(number))}",
     f"CC_GH_SHA={shlex.quote(sha)}",
@@ -239,17 +291,15 @@ PY
   # shellcheck disable=SC1090
   . "${GH_TMP}.sh"
   if [ "$CC_GH_STATE" != "MERGED" ] || [ -z "$CC_GH_SHA" ]; then
-    say "not captured — PR #${CC_GH_NUM}: merge not landed yet (state: ${CC_GH_STATE:-unknown})"
-    exit 0
+    gh_decided_skip "not captured — PR #${CC_GH_NUM}: merge not landed yet (state: ${CC_GH_STATE:-unknown})"
   fi
-  GH_USER="$(cd "$REPO_DIR" 2>/dev/null && gh api user --jq .login 2>/dev/null)" || GH_USER=""
+  GH_USER="$(cd "$REPO_DIR" 2>/dev/null && gh api user --jq .login 2>"${GH_TMP}.err")" || GH_USER=""
   if [ -z "$GH_USER" ]; then
-    say "not captured — could not attribute PR #${CC_GH_NUM}: gh api user failed"
+    say "not captured — could not attribute PR #${CC_GH_NUM}: gh api user failed$(gh_reason)"
     exit 0
   fi
   if [ "$CC_GH_MERGED_BY" != "$GH_USER" ]; then
-    say "not captured — PR #${CC_GH_NUM} was merged by ${CC_GH_MERGED_BY:-someone else}, not the gh account on this machine"
-    exit 0
+    gh_decided_skip "not captured — PR #${CC_GH_NUM} was merged by ${CC_GH_MERGED_BY:-someone else}, not the gh account on this machine"
   fi
 fi
 
@@ -429,10 +479,13 @@ EOF
 }
 # No reflog at all (core.logAllRefUpdates off, the bare-repo default) means no
 # evidence either way, and absent evidence is not evidence of a pull — capture.
-REFLOG=$(GIT reflog show --format='%H %gs' 2>/dev/null) || REFLOG=""
 # The gh path never consults the reflog: its provenance answer is the mergedBy
 # identity gate, and a PR merge arrives locally as a Fast-forward that #72
 # deliberately rejects.
+REFLOG=""
+if [ -z "$CC_GH_MODE" ]; then
+  REFLOG=$(GIT reflog show --format='%H %gs' 2>/dev/null) || REFLOG=""
+fi
 if [ -z "$CC_GH_MODE" ] && [ -n "$REFLOG" ]; then
   OURS=""
   for SHA_ONE in $SHAS; do
@@ -672,11 +725,12 @@ for SHA_ONE in $SHAS; do
   # would skip it and silently drop the capture. gh already verified the sha
   # via its JSON (a 40/64-char oid), so shape is the gate there.
   if [ -n "$CC_GH_MODE" ]; then
-    case "$SHA_ONE" in
-      [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
-        ONE_HASH="$SHA_ONE" ;;
-      *) continue ;;
-    esac
+    if [[ "$SHA_ONE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
+      ONE_HASH="$SHA_ONE"
+    else
+      say "not captured — PR #${CC_GH_NUM}: gh returned a malformed merge sha"
+      continue
+    fi
     ONE_MSG="$CC_GH_MSG"
     ONE_FILES="$(scrub_field "$CC_GH_FILES")"
   else

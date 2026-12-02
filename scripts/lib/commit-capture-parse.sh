@@ -93,16 +93,49 @@ EOF
 # by now, and `git add -A` on one line with `git commit` on the next is the most
 # common shape there is.
 #
-# Returns 0 when some segment invokes `git commit`, 1 otherwise. Sets
-# CC_GIT_C_DIR and CC_CD_TARGET to where git would have run.
+# Returns 0 when some segment invokes `git commit` or `gh pr merge`, 1 otherwise.
+# Sets CC_GIT_C_DIR and CC_CD_TARGET to where git would have run. A `gh pr merge`
+# sets CC_GH_PR_MERGE, CC_GH_PR_SEL (the number, URL or branch it named) and
+# CC_GH_PR_REPO (its --repo). When the same command also runs a git commit, the
+# git path owns the capture and CC_GH_MIXED reports the merge as not captured.
 CC_GIT_C_DIR=""
 CC_CD_TARGET=""
 CC_GH_PR_MERGE=0
-CC_GH_PR_NUM=""
+CC_GH_PR_SEL=""
+CC_GH_PR_REPO=""
+CC_GH_MIXED=0
+# Reads `gh pr merge`'s arguments the way gh does: the first positional is the
+# selector wherever it sits, and a value-taking flag's value is never one.
+cc_parse_gh_merge_args() {
+  local rest="$1" tok
+  while [ -n "$rest" ]; do
+    cc_take_token "$rest"
+    tok="$CC_TOKEN"
+    rest="$CC_REST"
+    case "$tok" in
+      -R|--repo)
+        cc_take_token "$rest"
+        rest="$CC_REST"
+        [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="$CC_TOKEN"
+        ;;
+      --repo=*) [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="${tok#--repo=}" ;;
+      -t|--subject|-b|--body|-F|--body-file|-A|--author-email|--match-head-commit)
+        cc_take_token "$rest"
+        rest="$CC_REST"
+        ;;
+      -*) ;;
+      *) [ -n "$CC_GH_PR_SEL" ] || CC_GH_PR_SEL="$tok" ;;
+    esac
+  done
+}
 cc_invokes_commit() {
-  local segments seg word args assign flag found=0 gh_args gh_rest
+  local segments seg word args assign flag found=0 gh_found=0 gh_args
   CC_GIT_C_DIR=""
   CC_CD_TARGET=""
+  CC_GH_PR_MERGE=0
+  CC_GH_PR_SEL=""
+  CC_GH_PR_REPO=""
+  CC_GH_MIXED=0
   segments="$(cc_strip_heredoc_bodies "$1")"
   segments="${segments//&&/$'\n'}"
   segments="${segments//||/$'\n'}"
@@ -159,6 +192,11 @@ cc_invokes_commit() {
     fi
     # Match the basename so /usr/bin/git counts, and remember a `cd` target: it is
     # where git actually ran.
+    # Once a git commit is found, later segments are scanned only for a
+    # `gh pr merge`: a later `cd` or `-C` did not move the commit already made.
+    if [ "$found" -eq 1 ]; then
+      [ "${word##*/}" = gh ] || continue
+    fi
     case "${word##*/}" in
       cd)
         while :; do
@@ -177,9 +215,16 @@ cc_invokes_commit() {
         # commit is created on GitHub's side and may never exist locally, so the
         # HEAD-comparison and reflog gates cannot see it (issue #308). Flag it
         # and let the hook branch to the gh path.
+        [ "$gh_found" -eq 0 ] || continue
         gh_args="$args"
         while :; do
           case "$gh_args" in
+            -R|--repo|-R' '*|--repo' '*)
+              cc_take_token "$gh_args"
+              cc_take_token "$CC_REST"
+              [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="$CC_TOKEN"
+              gh_args="$CC_REST"
+              ;;
             -*) cc_take_token "$gh_args"; gh_args="$CC_REST" ;;
             *) break ;;
           esac
@@ -191,27 +236,14 @@ cc_invokes_commit() {
             gh_args="$CC_REST"
             case "$gh_args" in
               merge|merge' '*)
-                CC_GH_PR_MERGE=1
-                # Optional PR number: `gh pr merge 123`. Flags (—squash,
-                # --delete-branch, -r/-R owner/repo) are skipped, not numbers.
-                cc_take_token "${gh_args#merge}"
-                gh_rest="$CC_TOKEN"
-                while :; do
-                  case "$gh_rest" in
-                    -*) cc_take_token "$gh_rest"; gh_rest="$CC_REST"
-                        [ -n "$gh_rest" ] || break
-                        cc_take_token "$gh_rest"; gh_rest="$CC_REST"
-                        ;;
-                    [0-9]*) CC_GH_PR_NUM="$gh_rest"; break ;;
-                    *) break ;;
-                  esac
-                done
-                found=1
-                break
+                gh_found=1
+                cc_parse_gh_merge_args "${gh_args#merge}"
+                [ "$found" -eq 0 ] || break
                 ;;
             esac
             ;;
         esac
+        [ "$gh_found" -eq 1 ] || CC_GH_PR_REPO=""
         continue
         ;;
       *) continue ;;
@@ -236,11 +268,22 @@ cc_invokes_commit() {
       [ -n "$args" ] || break
     done
     case "$args" in
-      commit|commit' '*|commit$'\t'*|merge|merge' '*|merge$'\t'*|rebase|rebase' '*|rebase$'\t'*|cherry-pick|cherry-pick' '*|cherry-pick$'\t'*|revert|revert' '*|revert$'\t'*) found=1; break ;;
+      commit|commit' '*|commit$'\t'*|merge|merge' '*|merge$'\t'*|rebase|rebase' '*|rebase$'\t'*|cherry-pick|cherry-pick' '*|cherry-pick$'\t'*|revert|revert' '*|revert$'\t'*)
+        found=1
+        [ "$gh_found" -eq 0 ] || break
+        ;;
     esac
   done <<EOF
 $segments
 EOF
+  if [ "$gh_found" -eq 1 ]; then
+    if [ "$found" -eq 1 ]; then
+      CC_GH_MIXED=1
+    else
+      CC_GH_PR_MERGE=1
+      found=1
+    fi
+  fi
   [ "$found" -eq 1 ]
 }
 
