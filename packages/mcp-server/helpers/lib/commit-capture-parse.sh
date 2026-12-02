@@ -104,32 +104,56 @@ CC_GH_PR_MERGE=0
 CC_GH_PR_SEL=""
 CC_GH_PR_REPO=""
 CC_GH_MIXED=0
+CC_GH_ARGS=""
+# Applies one gh flag token, consuming its value from CC_GH_ARGS when it takes
+# one. gh accepts -R x, -Rx, --repo x and --repo=x alike.
+cc_gh_flag() {
+  case "$1" in
+    -R|--repo)
+      cc_take_token "$CC_GH_ARGS"
+      CC_GH_ARGS="$CC_REST"
+      [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="$CC_TOKEN"
+      ;;
+    --repo=*) [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="${1#--repo=}" ;;
+    -R?*) [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="${1#-R}" ;;
+    -t|--subject|-b|--body|-F|--body-file|-A|--author-email|--match-head-commit)
+      cc_take_token "$CC_GH_ARGS"
+      CC_GH_ARGS="$CC_REST"
+      ;;
+  esac
+}
+# Consumes the flags in front of the next gh word, leaving the rest in CC_GH_ARGS.
+cc_skip_gh_flags() {
+  local tok
+  CC_GH_ARGS="$1"
+  while :; do
+    case "$CC_GH_ARGS" in
+      -*) ;;
+      *) return 0 ;;
+    esac
+    cc_take_token "$CC_GH_ARGS"
+    tok="$CC_TOKEN"
+    CC_GH_ARGS="$CC_REST"
+    cc_gh_flag "$tok"
+  done
+}
 # Reads `gh pr merge`'s arguments the way gh does: the first positional is the
 # selector wherever it sits, and a value-taking flag's value is never one.
 cc_parse_gh_merge_args() {
-  local rest="$1" tok
-  while [ -n "$rest" ]; do
-    cc_take_token "$rest"
+  local tok
+  CC_GH_ARGS="$1"
+  while [ -n "$CC_GH_ARGS" ]; do
+    cc_take_token "$CC_GH_ARGS"
     tok="$CC_TOKEN"
-    rest="$CC_REST"
+    CC_GH_ARGS="$CC_REST"
     case "$tok" in
-      -R|--repo)
-        cc_take_token "$rest"
-        rest="$CC_REST"
-        [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="$CC_TOKEN"
-        ;;
-      --repo=*) [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="${tok#--repo=}" ;;
-      -t|--subject|-b|--body|-F|--body-file|-A|--author-email|--match-head-commit)
-        cc_take_token "$rest"
-        rest="$CC_REST"
-        ;;
-      -*) ;;
+      -*) cc_gh_flag "$tok" ;;
       *) [ -n "$CC_GH_PR_SEL" ] || CC_GH_PR_SEL="$tok" ;;
     esac
   done
 }
 cc_invokes_commit() {
-  local segments seg word args assign flag found=0 gh_found=0 gh_args
+  local segments seg word args assign flag found=0 gh_found=0
   CC_GIT_C_DIR=""
   CC_CD_TARGET=""
   CC_GH_PR_MERGE=0
@@ -216,28 +240,15 @@ cc_invokes_commit() {
         # HEAD-comparison and reflog gates cannot see it (issue #308). Flag it
         # and let the hook branch to the gh path.
         [ "$gh_found" -eq 0 ] || continue
-        gh_args="$args"
-        while :; do
-          case "$gh_args" in
-            -R|--repo|-R' '*|--repo' '*)
-              cc_take_token "$gh_args"
-              cc_take_token "$CC_REST"
-              [ -n "$CC_GH_PR_REPO" ] || CC_GH_PR_REPO="$CC_TOKEN"
-              gh_args="$CC_REST"
-              ;;
-            -*) cc_take_token "$gh_args"; gh_args="$CC_REST" ;;
-            *) break ;;
-          esac
-          [ -n "$gh_args" ] || break
-        done
-        case "$gh_args" in
-          pr*)
-            cc_take_token "$gh_args"
-            gh_args="$CC_REST"
-            case "$gh_args" in
+        cc_skip_gh_flags "$args"
+        case "$CC_GH_ARGS" in
+          pr|pr' '*)
+            cc_take_token "$CC_GH_ARGS"
+            cc_skip_gh_flags "$CC_REST"
+            case "$CC_GH_ARGS" in
               merge|merge' '*)
                 gh_found=1
-                cc_parse_gh_merge_args "${gh_args#merge}"
+                cc_parse_gh_merge_args "${CC_GH_ARGS#merge}"
                 [ "$found" -eq 0 ] || break
                 ;;
             esac

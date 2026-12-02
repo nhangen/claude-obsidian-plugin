@@ -196,6 +196,8 @@ gh_asked "pr view 123 --json number,state,mergeCommit,mergedBy,url,title,baseRef
   || fail "the gh path never asked gh for the PR state"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 gh_asked "api user --jq .login" \
   || fail "the gh path never attributed the merge to the gh account"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+grep -q '^git reflog' "$TRACE_FILE" \
+  && fail "the gh path read the reflog"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 
 # --- 2. a merge not landed yet (queued, pending checks) is not captured -------
 write_pr OPEN "null" "null"
@@ -266,6 +268,10 @@ selector_case "gh pr merge 12 -R other/repo" "12 --repo other/repo"
 selector_case "gh pr merge https://github.com/o/r/pull/123" "https://github.com/o/r/pull/123"
 selector_case "gh pr merge my-branch --squash" "my-branch"
 selector_case "gh -R o/r pr merge 123" "123 --repo o/r"
+selector_case "gh --repo=o/r pr merge 9" "9 --repo o/r"
+selector_case "gh pr merge -Ro/r 5" "5 --repo o/r"
+selector_case "gh pr merge 7 --repo=o/r" "7 --repo o/r"
+selector_case "gh pr -R o/r merge 9" "9 --repo o/r"
 
 # --- 8. decided non-captures archive the snapshot; lost captures retain it ----
 # A queued or foreign merge is a definite "nothing to capture", so leaving the
@@ -308,6 +314,15 @@ case "$OUT" in
 esac
 case "$OUT" in *hash=*) fail "a PR with no url produced a capture record" ;; esac
 
+# --- 10b. a merge sha that is not a full hash is not captured ----------------
+write_pr MERGED abcdef12 mergeuser
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"gh returned a malformed merge sha"*) : ;;
+  *) fail "a short merge sha was not rejected"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *hash=*) fail "a short merge sha produced a capture record" ;; esac
+
 # --- 11. the file list is capped at 40 ----------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser "https://github.com/nhangen/claude-obsidian-plugin/pull/123" 45
 OUT="$(run_hook "$MERGE_CMD")"
@@ -323,7 +338,7 @@ write_pr MERGED "$MERGE_SHA" mergeuser
 for cmd in "git commit -m x && gh pr merge 123" "gh pr merge 123 && git commit -m x"; do
   OUT="$(run_hook "{\"tool_input\":{\"command\":\"$cmd\"},\"tool_response\":{}}")"
   case "$OUT" in
-    *"not captured — gh pr merge ran in the same call as a git commit"*) : ;;
+    *"not captured — gh pr merge is in the same call as a git commit"*) : ;;
     *) fail "\`$cmd\` dropped the merge without a message"$'\n'"got: ${OUT:-<empty>}" ;;
   esac
   gh_not_asked "pr view 123 $PV_JSON" || fail "\`$cmd\` took the gh path instead of the git path"

@@ -84,7 +84,7 @@ PAYLOAD_CWD="$(cc_json_value "$INPUT" '"cwd"')"
 
 cc_invokes_commit "$COMMAND_LINE" || exit 0
 if [ "$CC_GH_MIXED" = 1 ]; then
-  say "not captured — gh pr merge ran in the same call as a git commit; run it on its own to capture the merge"
+  say "not captured — gh pr merge is in the same call as a git commit; run it on its own to capture the merge"
 fi
 
 # Which repo? The commit may have been made in a worktree via
