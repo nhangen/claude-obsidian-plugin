@@ -1927,6 +1927,62 @@ class OwnershipTests(unittest.TestCase):
             self.assertIn("does not advertise directory", result.stderr)
         self.assertFalse((self.case / "hook-old").exists())
 
+    def test_capabilities_reports_untrusted_release(self):
+        profile = self.user_profile("untrusted")
+        source = Path(os.environ["OBSIDIAN_PUBLIC_CLIENT_SOURCE"])
+        bundle = self.case / "public-release"
+        subprocess.run(
+            [
+                sys.executable, "-B", str(source / "scripts/pack-obsidian-mcp-client.py"),
+                "--output", str(bundle),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        config = profile / "capture-profile.json"
+        value = json.loads(config.read_text())
+        value.update(
+            bundle=str(bundle),
+            releaseSha256=hashlib.sha256((bundle / "release.json").read_bytes()).hexdigest(),
+        )
+        config.write_text(json.dumps(value))
+        self.register_profiles({}, default=profile)
+        (bundle / "bin/unlisted").touch()
+
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                result = self.run_owner(
+                    "route",
+                    "--event",
+                    "UserPromptSubmit",
+                    payload=json.dumps(dict(cwd=str(self.case))),
+                    owner=owner,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("BUNDLE_UNTRUSTED", result.stderr)
+                self.assertNotIn("does not advertise", result.stderr)
+
+    def test_failed_capabilities_probe_does_not_expose_raw_output(self):
+        profile = self.user_profile("unavailable")
+        self.register_profiles({}, default=profile)
+        runtime = self.case / "bundle-unavailable/bin/obsidian-mcp-native"
+        runtime.write_text(
+            "import sys\n"
+            "print('obsidian-mcp-native: PRIVATE_VALUE', file=sys.stderr)\n"
+            "print('BUNDLE_UNTRUSTED PRIVATE_VALUE')\n"
+            "raise SystemExit(64)\n"
+        )
+        result = self.run_owner(
+            "route",
+            "--event",
+            "UserPromptSubmit",
+            payload=json.dumps(dict(cwd=str(self.case))),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("public runtime capabilities probe failed (exit 64)", result.stderr)
+        self.assertNotIn("PRIVATE_VALUE", result.stderr + result.stdout)
+
     def test_directory_capability_requires_declared_host_before_route_and_handoff(self):
         project = self.case / "plain"
         project.mkdir()
