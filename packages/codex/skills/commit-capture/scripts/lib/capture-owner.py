@@ -427,7 +427,18 @@ def public_command(profile, operation, deadline=None):
             check=False,
         )
         capability_name = "user-scope" if user_scope else "directory"
-        if capability.returncode or len(capability.stdout) > 262144:
+        if capability.returncode:
+            for output in (capability.stderr, capability.stdout):
+                for line in output[:4096].splitlines():
+                    code = line.removeprefix(b"obsidian-mcp-native: ")
+                    if code in (b"BUNDLE_UNTRUSTED", b"CAPABILITIES_ARGUMENTS_INVALID"):
+                        raise OwnershipError(
+                            "public runtime capabilities probe failed: " + code.decode("ascii")
+                        )
+            raise OwnershipError(
+                f"public runtime capabilities probe failed (exit {capability.returncode})"
+            )
+        if len(capability.stdout) > 262144:
             raise OwnershipError(
                 "public runtime does not advertise " + capability_name + " capture"
             )
