@@ -1927,6 +1927,10 @@ class OwnershipTests(unittest.TestCase):
             self.assertIn("does not advertise directory", result.stderr)
         self.assertFalse((self.case / "hook-old").exists())
 
+    @unittest.skipUnless(
+        os.environ.get("OBSIDIAN_PUBLIC_CLIENT_SOURCE"),
+        "set OBSIDIAN_PUBLIC_CLIENT_SOURCE to the CI-pinned public capture source",
+    )
     def test_capabilities_reports_untrusted_release(self):
         profile = self.user_profile("untrusted")
         source = Path(os.environ["OBSIDIAN_PUBLIC_CLIENT_SOURCE"])
