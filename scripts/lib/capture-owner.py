@@ -1399,6 +1399,24 @@ def check_excluded_repository(current, repo):
                 raise CaptureUnavailable(
                     "Obsidian capture excluded for this repository; nothing captured"
                 )
+    # The other direction. An exclusion that sits inside this repository used
+    # to be ignored entirely: the repository was recorded and the excluded
+    # folder's paths travelled with it into the vault. That is the leak. If the
+    # operator excluded a path inside a repository, the contents of that path
+    # are not to be captured, and the commit record that would carry them is
+    # withheld rather than quietly narrowed -- a partial record is not a
+    # capture the operator asked for.
+    for line in lines:
+        root = canonical_path(line)
+        for excluded in exclusions:
+            if excluded == root or not excluded.is_relative_to(root):
+                continue
+            raise CaptureUnavailable(
+                "Obsidian capture withheld: "
+                + str(excluded)
+                + " is excluded but sits inside this repository; move it out or "
+                "remove the exclusion, nothing captured"
+            )
 
 
 def setup_profile(home):

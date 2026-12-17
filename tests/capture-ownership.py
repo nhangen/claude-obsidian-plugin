@@ -2838,6 +2838,34 @@ class AddCommitTests(unittest.TestCase):
                 self.assert_never_ran(self.add(repo), "excluded")
         self.assert_reached_client(self.add(self.repository("Private-sibling")))
 
+    def test_add_commit_withholds_a_repository_containing_an_excluded_repository(
+        self,
+    ):
+        outer = self.repository("outer")
+        inner = self.repository("outer/secret")
+        self.owner_record(excluded_projects=[str(inner)])
+        # The excluded folder is a project of its own with its own history, so
+        # the outer commit record carries paths into it. That is the leak.
+        self.assert_never_ran(self.add(outer), "excluded but sits inside")
+        # The excluded repository on its own is still refused by the existing
+        # check, unchanged by this one.
+        self.assert_never_ran(self.add(inner), "excluded for this repository")
+
+    def test_add_commit_withholds_an_excluded_subfolder_inside_a_repository(
+        self,
+    ):
+        outer = self.repository("outer")
+        (outer / "vendor").mkdir()
+        self.owner_record(excluded_projects=[str(outer / "vendor")])
+        # The operator excluded a path inside this repository. Its contents are
+        # not to be captured, and the whole commit record is withheld rather
+        # than narrowed to the paths outside the exclusion.
+        self.assert_never_ran(self.add(outer), "excluded but sits inside")
+        # Removing the exclusion restores capture; nothing else about the
+        # repository changed.
+        self.owner_record(excluded_projects=[])
+        self.assert_reached_client(self.add(outer))
+
     def test_add_commit_matches_an_exclusion_typed_in_another_case(self):
         private = self.repository("Private")
         typed = self.case / "private"
