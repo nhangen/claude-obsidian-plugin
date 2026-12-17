@@ -528,6 +528,43 @@ class LoaderTest(unittest.TestCase):
                         current.symlink_to("releases/" + bundle.name)
                 self.assert_unchanged_capture()
 
+    def test_unpinned_current_release_says_to_rerun_setup_with_apply(self):
+        self.runtime()
+        self.configure("--apply")
+        # A pin bump that never finished installing leaves `current` on a release the
+        # packaged pin no longer names. That has to be reported as a mismatch instead of
+        # the generic verification failure, because the fix is rerunning setup. (#294)
+        pin_path = self.package / "skills/setup/scripts/client-v0.3.9.pin.json"
+        original = pin_path.read_bytes()
+        pin = json.loads(original)
+        pin["releaseId"] = "f" * 64
+        pin_path.write_text(json.dumps(pin))
+        try:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(self.package / "scripts/connection.py"),
+                    "read",
+                ],
+                env=self.env,
+                cwd=self.home,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 64, result.stderr)
+            self.assertEqual(result.stdout, "")
+            self.assertIn(
+                "obsidian connection: installed runtime does not match the packaged "
+                "release pin; run setup again with --apply",
+                result.stderr,
+            )
+        finally:
+            pin_path.write_bytes(original)
+        self.configure("--apply")
+
     def test_verifier_and_release_pin_tampering_is_refused(self):
         self.runtime()
         self.configure("--apply")
