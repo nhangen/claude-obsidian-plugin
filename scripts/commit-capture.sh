@@ -102,7 +102,17 @@ PROCESSING_FILE=""
 HEAD_BEFORE=""
 SNAP_ROOT=""
 SNAP_INTENT=""
+SNAP_EPOCH=""
 if [ -f "$SNAP_FILE" ]; then
+  SNAP_EPOCH="$(python3 - "$SNAP_FILE" <<'PY'
+import sys
+from pathlib import Path
+try:
+    print(max(0, int(Path(sys.argv[1]).stat().st_mtime)))
+except OSError:
+    pass
+PY
+)" || SNAP_EPOCH=""
   while IFS= read -r line; do
     case "$line" in
       sha=*) HEAD_BEFORE="${line#sha=}" ;;
@@ -238,7 +248,7 @@ PY
   fi
   PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_SEL:+"$CC_GH_PR_SEL"} \
     ${CC_GH_PR_REPO:+--repo "$CC_GH_PR_REPO"} \
-    --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
+    --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
   if [ -z "$PR_JSON" ] || ! printf '%s' "$PR_JSON" > "$GH_TMP"; then
     say "not captured — could not read PR state via gh for the gh pr merge path$(gh_reason)"
     exit 0
@@ -246,9 +256,12 @@ PY
   # The parse below is fail-closed: it writes the file only when gh's JSON
   # carries the fields the capture needs, and shlex.quote keeps every gh-provided
   # value (title included — the commit author does not control it here, but a PR
-  # title is still free text) a single shell token.
-  if ! python3 - "$GH_TMP" <<'PY' > "${GH_TMP}.sh"
+  # title is still free text) a single shell token. mergedAt must be usable for a
+  # MERGED PR: its merge timestamp is the only evidence separating this call from
+  # a failed retry of a merge completed before the PreToolUse snapshot.
+  if ! python3 - "$GH_TMP" "${SNAP_EPOCH:-}" <<'PY' > "${GH_TMP}.sh"
 import json, shlex, sys
+from datetime import datetime, timezone
 try:
     data = json.load(open(sys.argv[1]))
 except (OSError, ValueError):
@@ -268,6 +281,29 @@ if not isinstance(number, int) or number <= 0:
     sys.exit(0)
 if "/pull/" not in url or not branch:
     sys.exit(0)
+if state == "MERGED" and sha:
+    merged_at = text(data.get("mergedAt"))
+    try:
+        snapshot_epoch = int(sys.argv[2])
+    except ValueError:
+        # A known merged PR without a usable PreToolUse timestamp cannot be
+        # proven current. Emit a decided non-capture marker so the shell
+        # archives the snapshot; do not emit fields for a later capture path.
+        print("CC_GH_DECIDED_SKIP=1")
+        print(f"CC_GH_SKIP_REASON=not captured — PR #{number}: cannot establish mergedAt against this invocation")
+        sys.exit(0)
+    try:
+        parsed = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
+    except ValueError:
+        sys.exit(1)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    # A five-second skew allowance covers normal clock/file-timestamp jitter.
+    # It does not make an old mergedAt acceptable on a later day.
+    if int(parsed.timestamp()) < snapshot_epoch - 5:
+        print("CC_GH_DECIDED_SKIP=1")
+        print("CC_GH_SKIP_REASON=not captured — PR #{}: mergedAt is earlier than this invocation".format(number))
+        sys.exit(0)
 lines = [
     f"CC_GH_NUM={shlex.quote(str(number))}",
     f"CC_GH_SHA={shlex.quote(sha)}",
@@ -283,6 +319,29 @@ PY
   then
     say "not captured — could not parse gh pr view output"
     exit 0
+  fi
+  # The parser emits only shell assignments. Decide before sourcing so a
+  # timestamp rejection is archived consistently without supplying partial
+  # capture fields to the subsequent gates.
+  CC_GH_SKIP_REASON="$(python3 - "${GH_TMP}.sh" <<'PY'
+import sys
+from pathlib import Path
+try:
+    text = Path(sys.argv[1]).read_text()
+except OSError:
+    sys.exit(0)
+fields = {}
+for line in text.splitlines():
+    key, sep, value = line.partition("=")
+    if sep and key.isidentifier():
+        fields[key] = value
+if fields.get("CC_GH_DECIDED_SKIP") == "1":
+    print(fields.get("CC_GH_SKIP_REASON", "not captured — gh pr merge was not decided as a capture"))
+PY
+)"
+  if [ -n "$CC_GH_SKIP_REASON" ]; then
+    rm -f "${GH_TMP}.sh"
+    gh_decided_skip "$CC_GH_SKIP_REASON"
   fi
   if [ ! -s "${GH_TMP}.sh" ]; then
     say "not captured — gh pr view returned no usable PR data"

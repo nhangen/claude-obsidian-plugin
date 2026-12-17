@@ -102,9 +102,15 @@ write_pr() {
   local url="${4-https://github.com/nhangen/claude-obsidian-plugin/pull/123}" nfiles="${5:-0}"
   python3 - "$PR_JSON_FILE" "$state" "$sha" "$who" "$url" "$nfiles" <<'PY'
 import json, sys
+from datetime import datetime, timezone
 path, state, sha, who, url, nfiles = sys.argv[1:]
 merge_commit = {"oid": sha} if sha != "null" else None
 merged_by = {"login": who} if who != "null" else None
+merged_at = (
+    datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    if state == "MERGED" and sha != "null"
+    else None
+)
 files = [{"name": "scripts/keeper-core"}, {"name": "tests/x.sh"}]
 if int(nfiles):
     files = [{"name": f"f{i}.txt"} for i in range(int(nfiles))]
@@ -112,12 +118,24 @@ json.dump({
     "number": 123,
     "state": state,
     "mergeCommit": merge_commit,
+    "mergedAt": merged_at,
     "mergedBy": merged_by,
     "url": url,
     "title": "Test title for #123",
     "baseRefName": "master",
     "files": files,
 }, open(path, "w"))
+PY
+}
+
+write_pr_merged_at() {
+  local merged_at="$1"
+  python3 - "$PR_JSON_FILE" "$merged_at" <<'PY'
+import json, sys
+path, merged_at = sys.argv[1:]
+data = json.load(open(path))
+data["mergedAt"] = None if merged_at == "null" else merged_at
+json.dump(data, open(path, "w"))
 PY
 }
 
@@ -192,7 +210,7 @@ case "$OUT" in
   *"files=scripts/keeper-core,tests/x.sh"*) : ;;
   *) fail "merge capture lost the changed files"$'\n'"got: $OUT" ;;
 esac
-gh_asked "pr view 123 --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
+gh_asked "pr view 123 --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" \
   || fail "the gh path never asked gh for the PR state"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 gh_asked "api user --jq .login" \
   || fail "the gh path never attributed the merge to the gh account"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
@@ -228,7 +246,7 @@ case "$OUT" in
   *"hash=$MERGE_SHA"*) : ;;
   *) fail "gh pr merge without a number not captured"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
-gh_asked "pr view --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
+gh_asked "pr view --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" \
   || fail "numberless gh pr merge never asked gh for the current PR"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 
 # --- 5. non-merge gh calls stay silent ---------------------------------------
@@ -241,13 +259,13 @@ gh_not_asked "pr view" \
 # --- 6. silent paths are clean exits, not crashes -----------------------------
 write_pr OPEN "null" "null"
 run_hook_stderr "$MERGE_CMD"
-grep -qxF "gh pr view 123 --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" "$TRACE_FILE" \
+grep -qxF "gh pr view 123 --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" "$TRACE_FILE" \
   || fail "the stderr case never reached the gh path"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 
 # --- 7. the PR selector is found wherever it sits, and --repo is forwarded ----
 # A bare `gh pr view` resolves the *current branch's* PR, so a selector the
 # parser misses can attribute a different merged PR to this call.
-PV_JSON="--json number,state,mergeCommit,mergedBy,url,title,baseRefName,files"
+PV_JSON="--json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files"
 selector_case() {
   local cmd="$1" want="$2"
   write_pr MERGED "$MERGE_SHA" mergeuser
@@ -323,7 +341,23 @@ case "$OUT" in
 esac
 case "$OUT" in *hash=*) fail "a short merge sha produced a capture record" ;; esac
 
-# --- 11. the file list is capped at 40 ----------------------------------------
+# --- 11. a merge older than this invocation is not a new merge ---------------
+# `gh pr merge 12` can fail with "already merged" after gh has already recorded
+# the merge. The PostToolUse hook then still sees a MERGED state, merge sha and
+# matching merger; only GitHub's mergedAt proves it predates the PreToolUse
+# snapshot for this call.
+write_pr MERGED "$MERGE_SHA" mergeuser
+write_pr_merged_at "2000-01-01T00:00:00Z"
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"mergedAt is earlier than this invocation"*) : ;;
+  *) fail "an already-merged PR was captured again"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+case "$OUT" in *hash=*) fail "an already-merged PR produced a capture record" ;; esac
+processing_left && fail "an old merge left unresolved capture evidence"
+terminal_has gh_merge_not_captured || fail "an old merge was not archived as a decided non-capture"
+
+# --- 12. the file list is capped at 40 ----------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser "https://github.com/nhangen/claude-obsidian-plugin/pull/123" 45
 OUT="$(run_hook "$MERGE_CMD")"
 case "$OUT" in
@@ -332,7 +366,7 @@ case "$OUT" in
 esac
 case "$OUT" in *"f40.txt"*) fail "the file list was not capped at 40" ;; esac
 
-# --- 12. a git commit and a gh pr merge in one call ---------------------------
+# --- 13. a git commit and a gh pr merge in one call ---------------------------
 # The git path owns the commit; the merge is reported, never silently dropped.
 write_pr MERGED "$MERGE_SHA" mergeuser
 for cmd in "git commit -m x && gh pr merge 123" "gh pr merge 123 && git commit -m x"; do
