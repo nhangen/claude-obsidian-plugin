@@ -14,16 +14,39 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "${ROOT}/lib/resolve-config.sh"
 . "${ROOT}/lib/keeper-monitor.sh"
 
-CONFIG="$(resolve_obsidian_config "${CLAUDE_PLUGIN_ROOT:-${ROOT%/scripts}}")" || {
+# Plugin root for the config lookup. Same expression the resolve-time default uses,
+# so an explicit CLAUDE_PLUGIN_ROOT and a bare install agree on where to look.
+PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-${ROOT%/scripts}}"
+
+CONFIG="$(resolve_obsidian_config "$PLUGIN_ROOT")" || {
   echo "vaultkeeper: no config; run /obsidian:setup" >&2; exit 0; }
 
-cfg_val() { { grep "^$1:" "$CONFIG" 2>/dev/null || true; } | head -1 | sed "s/^$1: *//"; }
+# Settings are read through the shared frontmatter-bounded reader, not a local
+# grep/sed (#239). The hand-rolled reader kept the quotes off nothing and the
+# comment off nothing, so a config written the way YAML is normally written —
+# `vault_path: "/vaults/main"`, or `keeper_interval_secs: 900  # 15 min` — put
+# literal quote characters into the path, and `MAXAGE=$(( INTERVAL * 2 ))` then
+# aborted the tick on a bad arithmetic operand. Both failures exit 0, because the
+# tick is a cron/launchd job and a non-zero exit would page: maintenance stops
+# running while the job reports success. The reader also stops the body of the
+# config from answering — a documented example that opens a line with
+# `vault_path:` in prose used to win on file order.
+cfg_val() { obsidian_config_value "$1" "$PLUGIN_ROOT" || true; }
 VAULT="$(cfg_val vault_path)"
 [ -n "$VAULT" ] && [ -d "$VAULT" ] || { echo "vaultkeeper: vault not found: $VAULT" >&2; exit 0; }
 
 REQUIRED="$(cfg_val frontmatter_required)"; REQUIRED="${REQUIRED:-tags}"
 PRIORITY="$(cfg_val keeper_host_priority | tr ' ' ',')"
 INTERVAL="$(cfg_val keeper_interval_secs)"; INTERVAL="${INTERVAL:-900}"
+# A non-numeric interval is a config error, not an arithmetic abort: `set -e` plus
+# an invalid operand would kill the tick before the scan, which is the silent-stop
+# shape this reader exists to remove. Fall back to the default and say so.
+case "$INTERVAL" in
+  ''|*[!0-9]*)
+    printf 'vaultkeeper: ignoring non-numeric keeper_interval_secs (%s); using 900\n' "$INTERVAL" >&2
+    INTERVAL=900
+    ;;
+esac
 MAXAGE=$(( INTERVAL * 2 ))
 HOST="${VAULTKEEPER_HOST:-$(hostname -s)}"
 LEASE="$VAULT/.vaultkeeper"

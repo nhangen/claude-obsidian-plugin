@@ -569,4 +569,81 @@ if ! grep -q 'onlytype.md' "$DV/Librarian.md"; then
   fail "onlytype.md was not reported as a gap when required keys defaulted to tags"
 fi
 
+# --- tick settings go through the shared frontmatter reader (#239) ---
+# The tick read its config with a local grep/sed. That reader kept YAML quotes
+# and inline comments as literal path characters, so `vault_path: "/vaults/main"`
+# made the tick print `vault not found: "/vaults/main"` and exit 0 — maintenance
+# stops running while cron reports success. The parser tests already pinned these
+# forms; this pins that the production entry point uses the parser.
+QV="$TMP/quotedvault"; mkdir -p "$QV/Inbox"
+printf -- '---\ntags: [x]\ntype: note\n---\nbody\n' > "$QV/clean.md"
+printf -- '---\ntags: [x]\n---\nbody\n' > "$QV/gap.md"
+QCFG="$TMP/quoted.local.md"
+cat > "$QCFG" <<EOF
+---
+vault_path: "$QV"  # quoted, and commented
+frontmatter_required: "tags type"
+keeper_host_priority: ml-1 mbp
+keeper_interval_secs: 900  # fifteen minutes
+---
+
+Example, do not copy:
+vault_path: $TMP/decoy-vault
+frontmatter_required: nonexistent_key
+EOF
+QOUT="$TMP/quoted.out"
+set +e
+OBSIDIAN_LOCAL_MD="$QCFG" VAULTKEEPER_HOST="ml-1" \
+  bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >"$QOUT" 2>&1
+QRC=$?
+set -e
+[ "$QRC" -eq 0 ] || fail "the tick aborted on a quoted vault_path (rc=$QRC); got: $(cat "$QOUT")"
+if grep -q 'vault not found' "$QOUT"; then
+  fail "the tick read the quotes as path characters: $(cat "$QOUT")"
+fi
+[ -f "$QV/Librarian.md" ] \
+  || fail "a quoted vault_path stopped maintenance; got: $(cat "$QOUT")"
+# The interval carried a trailing comment. Under `set -e` the arithmetic below
+# would have killed the tick before the scan, so its presence is what makes this
+# arm about the reader rather than about the path.
+grep -q 'scan complete' "$QOUT" \
+  || fail "the tick did not reach the scan with a commented keeper_interval_secs; got: $(cat "$QOUT")"
+# frontmatter_required arrived quoted; the quotes must not become a required key.
+grep -q 'gap.md' "$QV/Librarian.md" \
+  || fail "the quoted frontmatter_required did not surface the gap; got: $(cat "$QV/Librarian.md")"
+if grep -q 'clean.md' "$QV/Librarian.md"; then
+  fail "a quoted frontmatter_required turned into a bogus required key and flagged a clean note"
+fi
+# The body example must not answer. Both decoy keys sit BELOW the real ones, so a
+# reader with no frontmatter bound still wins on file order here — this arm pins
+# that the decoys are inert by construction, which is what lets the arms above
+# fail if the bound is ever removed.
+if grep -q 'nonexistent_key' "$QV/Librarian.md"; then
+  fail "a body example overrode the frontmatter settings"
+fi
+
+# A non-numeric interval is a config error, not an arithmetic abort. `set -e` plus
+# an invalid operand killed the tick before the scan — the same silent-stop shape.
+NV2="$TMP/badintervaltick"; mkdir -p "$NV2/Inbox"
+printf -- '---\ntags: [x]\n---\nbody\n' > "$NV2/n.md"
+NVC="$TMP/badinterval.local.md"
+cat > "$NVC" <<EOF
+---
+vault_path: $NV2
+keeper_host_priority: ml-1
+keeper_interval_secs: soon
+---
+EOF
+NVOUT="$TMP/badinterval.out"
+set +e
+OBSIDIAN_LOCAL_MD="$NVC" VAULTKEEPER_HOST="ml-1" \
+  bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >"$NVOUT" 2>&1
+NVRC=$?
+set -e
+[ "$NVRC" -eq 0 ] || fail "a non-numeric interval aborted the tick (rc=$NVRC); got: $(cat "$NVOUT")"
+grep -q 'ignoring non-numeric keeper_interval_secs' "$NVOUT" \
+  || fail "the bad interval was swallowed silently; got: $(cat "$NVOUT")"
+[ -f "$NV2/Librarian.md" ] \
+  || fail "a bad interval cost the tick its digest; got: $(cat "$NVOUT")"
+
 echo "PASS: vaultkeeper-tick"
