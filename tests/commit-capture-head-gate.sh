@@ -120,7 +120,7 @@ run_post_verbose() {
 reset_state() { rm -rf "${STATE_HOME:?}/claude-obsidian"; }
 
 REPO="$WORK/repo"
-mkrepo "$REPO" "https://gitlab.com/altamira2/mtf-builder.git"
+mkrepo "$REPO" "https://gitlab.com/example-org/example-repo.git"
 commit_in "$REPO" "seed commit"
 
 # --- 1. a commit that lands between pre and post is captured -----------------
@@ -130,7 +130,7 @@ run_pre "$P"
 commit_in "$REPO" "real work"
 run_post_verbose "$P"
 case "$POST_OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "a commit that landed during the call was not captured"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 [ -z "$POST_ERR" ] || fail "a successful capture wrote to stderr: $POST_ERR"
@@ -718,7 +718,7 @@ run_pre "$P_PRE"
 commit_in "$REPO" "work behind a wrapper"
 run_post_verbose "$P_POST"
 case "$POST_OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "a commit whose command was rewritten to 'rtk git' between pre and post was lost"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 # And the snapshot must be consumed, not leaked until the daily sweep.
@@ -745,7 +745,7 @@ h = d["hookSpecificOutput"]
 assert h["hookEventName"] == "PostToolUse", h
 ctx = h["additionalContext"]
 assert "obsidian-commit-capture: hash=" in ctx, ctx
-assert "org_repo=altamira2/mtf-builder" in ctx, ctx
+assert "org_repo=example-org/example-repo" in ctx, ctx
 EOF
 
 # A diagnostic travels the same way — a "not captured" line printed as bare text
@@ -943,10 +943,10 @@ case "$POST_OUT" in
   *) fail "a commit made in a worktree was not captured at all"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 GOT_NAME="$(printf '%s' "$POST_OUT" | sed -n 's/.*repo_name=\([^ |]*\).*/\1/p')"
-[ "$GOT_NAME" = "mtf-builder" ] \
-  || fail "repo_name=${GOT_NAME:-<absent>}, expected mtf-builder — a note filed from a PR worktree must not be tagged with the checkout directory"$'\n'"got: $POST_OUT"
+[ "$GOT_NAME" = "example-repo" ] \
+  || fail "repo_name=${GOT_NAME:-<absent>}, expected example-repo — a note filed from a PR worktree must not be tagged with the checkout directory"$'\n'"got: $POST_OUT"
 case "$POST_OUT" in
-  *'org_repo=altamira2/mtf-builder'*) : ;;
+  *'org_repo=example-org/example-repo'*) : ;;
   *) fail "a worktree commit was filed under the wrong org_repo"$'\n'"got: $POST_OUT" ;;
 esac
 

@@ -366,17 +366,6 @@ class CaptureCommitTest(unittest.TestCase):
         )
         self.assertNotIn("untrusted-action-text", result.stderr + result.stdout)
 
-    def test_mtf_builder_is_the_only_target_override(self):
-        self.git(
-            "remote", "set-url", "origin", "git@github.com:altamira2/mtf-builder.git"
-        )
-        result = self.run_capture(self.event())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            self.call_records()[0]["target_path"],
-            "Altamira/mtf-builder/commits/2026-10-09-mtf-builder-commits.md",
-        )
-
     def test_missing_failed_and_malformed_events_do_not_start_bridge(self):
         for raw in ("", "not-json", json.dumps(self.event(outcome="failure"))):
             with self.subTest(raw=raw[:20]):
