@@ -125,7 +125,7 @@ PY
 # this exact payload; seed one whose root matches the stub's toplevel and whose
 # sha is the stub's HEAD, because a gh pr merge leaves the local tip unmoved.
 seed_snapshot() {
-  local payload="$1"
+  local payload="$1" branch="${2-}"
   local key
   key="$(
     . "${ROOT_DIR}/scripts/lib/commit-capture-parse.sh"
@@ -134,7 +134,7 @@ seed_snapshot() {
   rm -rf "${STATE_HOME:?}/claude-obsidian"
   : > "$TRACE_FILE"
   mkdir -p "${STATE_HOME}/claude-obsidian/pre-commit-head"
-  printf 'sha=%s\nroot=%s\nintent=\n' "$LOCAL_HEAD" "$REPO_DIR" \
+  printf 'sha=%s\nroot=%s\nbranch=%s\nintent=\n' "$LOCAL_HEAD" "$REPO_DIR" "$branch" \
     > "${STATE_HOME}/claude-obsidian/pre-commit-head/${key}"
 }
 
@@ -230,6 +230,20 @@ case "$OUT" in
 esac
 gh_asked "pr view --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
   || fail "numberless gh pr merge never asked gh for the current PR"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# `gh pr merge --delete-branch` checks out the base branch before PostToolUse.
+# The pre-hook's branch field is the source branch and remains a valid selector.
+# Seed once and invoke the hook directly: run_hook would seed again and hide a
+# regression where the post-hook consumes but cannot read the branch field.
+seed_snapshot "$MERGE_CMD_NO_NUM" "feature/merged"
+OUT="$(printf '%s' "$MERGE_CMD_NO_NUM" | PATH="${BIN_DIR}:$PATH" OBSIDIAN_LOCAL_MD="$CFG_FILE" \
+  XDG_STATE_HOME="$STATE_HOME" bash "$SCRIPT" 2>/dev/null || true)"
+case "$OUT" in
+  *"hash=$MERGE_SHA"*) : ;;
+  *) fail "numberless --delete-branch merge did not capture using the pre-hook branch"$'\n'"got: ${OUT:-<empty>}" ;;
+esac
+gh_asked "pr view feature/merged --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files" \
+  || fail "numberless --delete-branch merge did not ask gh about the pre-hook branch"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 
 # --- 5. non-merge gh calls stay silent ---------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser
