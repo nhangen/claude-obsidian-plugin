@@ -91,6 +91,110 @@ class GuidanceCompatibilityTest(unittest.TestCase):
                             self.binding,
                         )
 
+    def test_only_a_sibling_setup_skill_supplies_a_release_pin(self):
+        # Both shipped copies sit three levels under their package root, and an
+        # installed plugin keeps scripts/ and skills/ as siblings there, so only
+        # the packaged twin has a pin to read. A checkout reports no pin rather
+        # than guessing one from an unrelated directory.
+        # An installed plugin keeps scripts/ and skills/ as siblings of one
+        # package root, so the sibling skill lives three levels above the
+        # library's parent for a packaged copy, and four for a checkout.
+        here = Path(self.runtime["__file__"]).resolve().parent
+        pins = self.runtime["codex_pins"]()
+        self.assertEqual(
+            pins,
+            tuple(
+                candidate
+                for candidate in (
+                    here.parents[2] / "skills/setup/scripts/bootstrap-runtime.py",
+                    here.parents[3] / "skills/setup/scripts/bootstrap-runtime.py",
+                )
+                if candidate.is_file()
+            ),
+        )
+        if pins:
+            # The pin only ever resolves through a sibling setup skill, never by
+            # walking up out of the package it belongs to.
+            roots = (here.parents[2], here.parents[3])
+            for candidate in pins:
+                self.assertIn(candidate.parents[3], roots)
+            pin = self.runtime["codex_pin"]()
+            self.assertEqual(pin["repository"], "nhangen/obsidian-mcp")
+            self.assertRegex(pin["tag"], r"^client-v[0-9]+\.[0-9]+\.[0-9]+$")
+            self.assertRegex(pin["releaseId"], r"^[0-9a-f]{64}$")
+            for entry in pin["assets"].values():
+                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
+                self.assertGreater(entry["size"], 0)
+        else:
+            self.assertIsNone(self.runtime["codex_pin"]())
+
+    def test_unreadable_packaged_pin_closes_status_instead_of_hiding_drift(self):
+        pins = self.runtime["codex_pins"]()
+        if not pins:
+            self.skipTest("NOT_APPLICABLE: this copy ships no packaged release pin")
+        bootstrap = self.runtime["codex_pin"]
+        loader = bootstrap.__globals__["runpy"]
+        original = loader.run_path
+
+        def unreadable(script):
+            if Path(script) == pins[0]:
+                raise OSError("pin unreadable")
+            return original(script)
+
+        with mock.patch.object(loader, "run_path", unreadable):
+            with self.assertRaisesRegex(
+                self.runtime["OwnershipError"], "drift unreported"
+            ):
+                bootstrap()
+        self.assertIs(loader.run_path, original)
+
+        def invalid_pin(script):
+            namespace = original(script)
+            namespace["read_pin"] = lambda: (_ for _ in ()).throw(
+                namespace["BootstrapError"]("packaged release pin is invalid")
+            )
+            return namespace
+
+        with mock.patch.object(loader, "run_path", invalid_pin):
+            with self.assertRaisesRegex(
+                self.runtime["OwnershipError"], "packaged release pin is invalid"
+            ):
+                bootstrap()
+
+    def test_drift_names_both_identities_only_when_they_differ(self):
+        drift = self.runtime["codex_drift"]
+        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.9"}
+        for record, pin in (
+            (None, pinned),
+            ({"releaseId": "a" * 64}, pinned),
+            ({"releaseId": "a" * 64}, None),
+            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.9"}),
+            ({}, pinned),
+            ({"releaseId": 7}, pinned),
+            ({"releaseId": "a" * 64}, "not a pin"),
+        ):
+            with self.subTest(record=record, pin=pin):
+                self.assertIsNone(drift(record, pin))
+        older = {"releaseId": "b" * 64, "tag": "client-v0.3.8"}
+        self.assertEqual(
+            drift(older, pinned),
+            dict(
+                release_id="b" * 64,
+                pinned_release_id="a" * 64,
+                pinned_tag="client-v0.3.9",
+                upgrade=(
+                    "re-run codex-activate against the pinned release directory "
+                    "with --create-profile; an existing attached profile cannot "
+                    "be rebound"
+                ),
+            ),
+        )
+        # A binding newer than the pin is drift too; setup reports both directions.
+        self.assertEqual(
+            sorted(drift(pinned, older)),
+            ["pinned_release_id", "pinned_tag", "release_id", "upgrade"],
+        )
+
 
 class PackagedGuidanceCompatibilityTest(GuidanceCompatibilityTest):
     def setUp(self):
@@ -202,6 +306,17 @@ class ActivationTest(unittest.TestCase):
         result = self.activation()
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def runtime_pin(self):
+        """The packaged release pin the installed copy reads."""
+        bootstrap = runpy.run_path(
+            str(self.installed / "skills/setup/scripts/bootstrap-runtime.py")
+        )
+        return bootstrap["read_pin"]()
+
+    @property
+    def binding_keys(self):
+        return ("profile", "bundle", "externalReleaseSha256", "releaseId", "python")
 
     def record_path(self):
         return (
@@ -2094,6 +2209,55 @@ print(json.dumps(results))
         self.assertEqual(json.loads(result.stdout)["codex_home"], str(missing))
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(missing.exists())
+
+    def test_status_reports_release_drift_without_rewriting_state(self):
+        # A pin bump leaves a working but older capture: activation keeps the
+        # release it ran with and a profile cannot be rebound, so status has to
+        # name both identities and the upgrade path, and stay read-only.
+        self.activate()
+        path = self.record_path()
+        value = json.loads(path.read_bytes())
+        pinned = self.runtime_pin()["releaseId"]
+        # Simulate a binding activated against an older client than the pin.
+        value["releaseId"] = "0" * 64
+        value["retained_profiles"] = [
+            {key: value[key] for key in self.binding_keys}
+        ]
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        before = self.snapshot()
+        result = self.cli("codex-status", "--codex-home", str(self.home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["status"], "configured")
+        self.assertEqual(
+            status["release_drift"],
+            dict(
+                release_id="0" * 64,
+                pinned_release_id=pinned,
+                pinned_tag=self.runtime_pin()["tag"],
+                upgrade=status["release_drift"]["upgrade"],
+            ),
+        )
+        self.assertIn("--create-profile", status["release_drift"]["upgrade"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_status_omits_drift_when_the_binding_matches_the_pin(self):
+        self.activate()
+        path = self.record_path()
+        value = json.loads(path.read_bytes())
+        pinned = self.runtime_pin()["releaseId"]
+        value["releaseId"] = pinned
+        value["retained_profiles"] = [
+            {key: value[key] for key in self.binding_keys}
+        ]
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        result = self.cli("codex-status", "--codex-home", str(self.home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["status"], "configured")
+        self.assertNotIn("release_drift", status)
 
     def test_corrupt_inventory_on_key_miss_never_falls_back_to_dormant(self):
         self.activate()

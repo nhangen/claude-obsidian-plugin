@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import selectors
 import shlex
 import signal
@@ -1700,6 +1701,70 @@ def validate_codex_record(value, home):
     return value
 
 
+def codex_pins():
+    """Candidate locations of the packaged setup skill's pin reader.
+
+    Both shipped copies sit three levels under their package root
+    (`scripts/lib/` and `skills/commit-capture/scripts/lib/`), and an installed
+    plugin keeps `scripts/` and `skills/` as siblings there, so the packaged
+    pin is `<package>/skills/setup/scripts/bootstrap-runtime.py`. A checkout
+    keeps only the canonical copy under `scripts/lib/` and mirrors it at
+    packaging time, so it has no sibling skill to load and reports no pin.
+    """
+    here = Path(__file__).resolve().parent
+    return tuple(
+        candidate
+        for candidate in (
+            here.parents[2] / "skills/setup/scripts/bootstrap-runtime.py",
+            here.parents[3] / "skills/setup/scripts/bootstrap-runtime.py",
+        )
+        if candidate.is_file()
+    )
+
+
+def codex_pin():
+    """Return the packaged release pin, or None when no pin ships alongside."""
+    pins = codex_pins()
+    if not pins:
+        return None
+    bootstrap = None
+    for script in pins:
+        try:
+            bootstrap = runpy.run_path(str(script))
+        except OwnershipError:
+            raise
+        except Exception as error:
+            raise OwnershipError(
+                "packaged release pin unavailable; Codex capture drift unreported"
+            ) from error
+    try:
+        return bootstrap["read_pin"]()
+    except bootstrap["BootstrapError"] as error:
+        raise OwnershipError(str(error)) from error
+
+
+def codex_drift(record, pin):
+    """Report a binding still running a release older or newer than the pin.
+
+    Activation intentionally keeps the client release it was activated with,
+    and codex_profile refuses to rebind an existing profile to another bundle,
+    so a pin bump leaves a working but older capture that nothing reports.
+    """
+    pinned = pin.get("releaseId") if isinstance(pin, dict) else None
+    if not isinstance(record, dict) or not isinstance(pinned, str):
+        return None
+    release_id = record.get("releaseId")
+    if not isinstance(release_id, str) or release_id == pinned:
+        return None
+    return dict(
+        release_id=release_id,
+        pinned_release_id=pinned,
+        pinned_tag=pin.get("tag"),
+        upgrade="re-run codex-activate against the pinned release directory with "
+        "--create-profile; an existing attached profile cannot be rebound",
+    )
+
+
 def codex_inventory():
     base = root() / "capture-ownership"
     for path in (root(), base, base / "codex"):
@@ -2933,6 +2998,10 @@ def codex_main():
                 ownership=record,
                 global_ownership=ownership(read_only=True),
             )
+            if record is not None:
+                drift = codex_drift(record, codex_pin())
+                if drift is not None:
+                    result["release_drift"] = drift
         else:
             result = codex_transition(args, home)
     except (
