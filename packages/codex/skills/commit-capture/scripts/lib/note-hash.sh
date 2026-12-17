@@ -199,10 +199,21 @@ keeper_lock_release() {
   [ "$force_failure" != 1 ]
 }
 
+# KEEPER_LOCK_UNAVAILABLE is set for the duration of the call when the lock could not be
+# taken at all, so the callback's own exit status is never mistaken for it. Without this a
+# caller cannot tell "the locked work failed" from "the locked work never ran", and both
+# arrive as 1 — which is exactly the distinction a deferred-write caller has to make (#238).
+# It is set, not exported, so a callback cannot read it as a verdict about its own work.
 keeper_with_lock() {
   local key="$1" lock rc
   shift
-  lock="$(keeper_lock_acquire "$key")" || return 1
+  if ! lock="$(keeper_lock_acquire "$key")"; then
+    KEEPER_LOCK_UNAVAILABLE=1
+    return 1
+  fi
+  # Clear the flag on the path that actually ran the callback, so a stale value from an
+  # earlier failed acquire in the same shell cannot be read as this call's verdict.
+  KEEPER_LOCK_UNAVAILABLE=0
   KEEPER_DEFER_OUTPUT=1
   if "$@"; then rc=0; else rc=$?; fi
   if ! keeper_lock_release "$lock"; then
@@ -216,6 +227,9 @@ keeper_with_lock() {
   if [ "${KEEPER_OUTCOME_EMITTED:-0}" = 1 ] && type keeper_print_outcome >/dev/null 2>&1; then
     keeper_print_outcome "$KEEPER_PENDING_OUTCOME" "$KEEPER_PENDING_VALUE"
   fi
+  # A crashed process never gets here, and a caller that reads the flag after a crash must
+  # not see "unavailable" from a lock that was in fact held.
+  KEEPER_LOCK_UNAVAILABLE=0
   return "$rc"
 }
 
