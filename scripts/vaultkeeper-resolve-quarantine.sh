@@ -173,8 +173,22 @@ cmd_list() {
     return 0
   fi
   [ "$dir_rc" -eq 0 ] || return 1
-  local files
-  files="$(find "$q_dir" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | sort)"
+  # find exits 0 on a directory it cannot read and only mentions it on stderr, so the
+  # walk's stderr is kept alongside its output and the read counts as failed when there
+  # is any of it. Discarding stderr used to collapse a failed read into an empty list
+  # and print "Quarantine is empty." while conflicts sat there unread. (#248)
+  local files find_err err_file rc=0
+  err_file="$(mktemp)"
+  files="$(find "$q_dir" -maxdepth 1 -type f ! -name '.*' 2>"$err_file" | sort)" || rc=$?
+  find_err="$(cat "$err_file")"
+  rm -f -- "$err_file"
+  if [ "$rc" -ne 0 ] || [ -n "$find_err" ]; then
+    if [ -n "$find_err" ]; then
+      printf '%s\n' "$find_err" >&2
+    fi
+    printf 'error: could not read quarantine directory %s\n' "$q_dir" >&2
+    return 1
+  fi
   if [ -z "$files" ]; then
     printf 'Quarantine is empty.\n'
     return 0
@@ -210,11 +224,23 @@ cmd_diff() {
   diff -u "$live" "$q_file" || [ $? -eq 1 ]
 }
 
+# Every caller reports success right after removing a quarantine copy, so the
+# removal has to be checked: `rm -f` returns 0 for a file that is not there, but
+# still fails on a read-only mount or a permission error, and the copy would stay
+# behind while the operator is told it went away. (#248)
+_remove_quarantine_copy() {
+  local q_file="$1"
+  rm -f -- "$q_file" || {
+    printf 'error: could not remove %s\n' "$q_file" >&2
+    return 1
+  }
+}
+
 _discard_locked() {
   local vault="$1" target="$2"
   local q_file
   q_file="$(_validate_quarantine_file "$vault" "$target")" || return 1
-  rm -f "$q_file"
+  _remove_quarantine_copy "$q_file" || return 1
   printf 'Discarded %s\n' "$(basename "$q_file")"
 }
 
@@ -272,7 +298,7 @@ _merge_locked() {
   case "$b" in
     *[0-9]-Librarian.sync-conflict-*|*[0-9]-_vaultkeeper.base.sync-conflict-*|*[0-9]-_vaultkeeper.sync-conflict-*.base)
       printf 'Machine-owned file %s is regenerated every tick; discarding quarantine copy.\n' "$b"
-      rm -f "$q_file"
+      _remove_quarantine_copy "$q_file" || return 1
       return 0
       ;;
   esac
@@ -291,7 +317,11 @@ _merge_locked() {
           "$MERGE_ADDED" "$b" "$MERGE_SKIPPED" >&2
         return 1
       fi
-      rm -f "$q_file"
+      if ! _remove_quarantine_copy "$q_file"; then
+        printf 'error: %s item(s) merged into Pending.md but %s could not be cleared; quarantine copy kept\n' \
+          "$MERGE_ADDED" "$b" >&2
+        return 1
+      fi
       printf 'Merged %s item(s) into Pending.md and cleared %s\n' "$MERGE_ADDED" "$b"
       return 0
       ;;

@@ -275,4 +275,96 @@ grep -qF -- "refusing path outside .vaultkeeper-quarantine" <<<"$ERR" || fail "o
 [ -f "$V/elsewhere.md" ] || fail "file outside the quarantine was removed"
 rm -f "$V/elsewhere.md"
 
+# 25. #248 — a quarantine copy that cannot be removed is reported, not celebrated.
+# discard/machine-merge/Pending-merge all print success right after `rm -f`, which
+# returns 0 only when the file is gone. Make rm fail for the quarantine path and each
+# arm must exit non-zero, name the file, and leave the copy on disk.
+# Only the quarantine copies fail; every other rm (temp files, locks) keeps working,
+# so a failure at one site cannot mask the others.
+REAL_RM="$(command -v rm)"
+mkdir -p "$TMP/stubbin"
+cat > "$TMP/stubbin/rm" <<STUB
+#!/usr/bin/env bash
+if [ "\${STUB_RM_FAIL:-0}" = 1 ]; then
+  for arg in "\$@"; do
+    case "\$arg" in
+      *.vaultkeeper-quarantine/*) exit 1 ;;
+    esac
+  done
+fi
+exec "$REAL_RM" "\$@"
+STUB
+chmod +x "$TMP/stubbin/rm"
+
+rm_arm() {
+  local label="$1" sub="$2" qf="$3"
+  local out rc=0
+  out="$(PATH="$TMP/stubbin:$PATH" STUB_RM_FAIL=1 "$SCRIPT" "$sub" "$qf" --vault "$V" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "$label: a failed rm should exit non-zero, got 0 (output: $out)"
+  grep -qF -- "could not remove" <<<"$out" || fail "$label: removal failure not reported; got: $out"
+  grep -qF -- "$qf" <<<"$out" || fail "$label: failure message does not name $qf; got: $out"
+  [ -f "$Q/$qf" ] || fail "$label: quarantine copy was removed anyway"
+  # A later success on the same file must still work — the stub only fails while armed.
+  "$SCRIPT" "$sub" "$qf" --vault "$V" >/dev/null || fail "$label: same file could not be resolved once rm worked again"
+  [ ! -f "$Q/$qf" ] || fail "$label: quarantine copy left behind after a successful resolve"
+}
+
+QF_RM_DISCARD="1700000030-Live.sync-conflict-20261010-171717-MBP.md"
+printf 'rm arm discard\n' > "$Q/$QF_RM_DISCARD"
+rm_arm "discard" "discard" "$QF_RM_DISCARD"
+
+QF_RM_MACHINE="1700000031-Librarian.sync-conflict-20261010-181818-MBP.md"
+printf 'rm arm librarian\n' > "$Q/$QF_RM_MACHINE"
+rm_arm "machine-owned merge" "merge" "$QF_RM_MACHINE"
+
+printf -- '- [ ] base task\n' > "$V/Pending.md"
+QF_RM_PENDING="1700000032-Pending.sync-conflict-20261010-191919-MBP.md"
+printf -- '- [ ] rm arm task\n' > "$Q/$QF_RM_PENDING"
+rm_arm "Pending merge" "merge" "$QF_RM_PENDING"
+
+# The Pending arm applies the merge before it clears the copy, so when the clear fails
+# the operator must be told the merge landed and the copy survived, and must not be
+# told the file was cleared.
+printf -- '- [ ] base task\n' > "$V/Pending.md"
+printf -- '- [ ] rerun task\n' > "$Q/$QF_RM_PENDING"
+rc=0
+ERR="$(PATH="$TMP/stubbin:$PATH" STUB_RM_FAIL=1 "$SCRIPT" merge "$QF_RM_PENDING" --vault "$V" 2>&1)" || rc=$?
+[ "$rc" -ne 0 ] || fail "Pending clear failure should exit non-zero (got: $ERR)"
+[ -f "$Q/$QF_RM_PENDING" ] || fail "quarantine copy removed although the clear failed"
+grep -qxF -- "- [ ] rerun task" "$V/Pending.md" || fail "merge was not applied before the failed clear; got: $ERR"
+grep -qF -- "could not be cleared" <<<"$ERR" || fail "failure did not say the copy was kept; got: $ERR"
+grep -qF -- "and cleared" <<<"$ERR" && fail "reported a clear that did not happen; got: $ERR"
+rm -f "$Q/$QF_RM_PENDING"
+
+# 26. #248 — a failed quarantine read is not reported as an empty quarantine.
+# `find ... 2>/dev/null` swallowed the error, collapsed to an empty list, and exited 0
+# with "Quarantine is empty." The stub stands in for the real find behaviour that made
+# this easy to miss: it exits 0 and only mentions the problem on stderr, which is what
+# find does on a directory it cannot read.
+mkdir -p "$TMP/stubbin"
+cat > "$TMP/stubbin/find" <<'STUB'
+#!/bin/sh
+if [ "${STUB_FIND_FAIL:-0}" = "1" ]; then
+  printf '%s: Permission denied\n' "find" >&2
+  exit 0
+fi
+exec /usr/bin/find "$@"
+STUB
+chmod +x "$TMP/stubbin/find"
+
+READ_Q="$TMP/readable-q-vault"
+mkdir -p "$READ_Q/.vaultkeeper-quarantine"
+echo "sanity" > "$READ_Q/.vaultkeeper-quarantine/1700000039-Ready.sync-conflict-20261010-191919-MBP.md"
+OUT="$(PATH="$TMP/stubbin:$PATH" STUB_FIND_FAIL=0 "$SCRIPT" list --vault "$READ_Q" 2>&1)" ||
+  fail "readable quarantine should list; got: $OUT"
+grep -qF -- "Quarantined conflicts" <<<"$OUT" || fail "stubbed find did not pass through; got: $OUT"
+
+rc=0
+OUT="$(PATH="$TMP/stubbin:$PATH" STUB_FIND_FAIL=1 "$SCRIPT" list --vault "$READ_Q" 2>&1)" || rc=$?
+[ "$rc" -ne 0 ] || fail "a failed quarantine read should exit non-zero (got: $OUT)"
+grep -qF -- "could not read quarantine directory" <<<"$OUT" || fail "failed read not reported; got: $OUT"
+grep -qF -- "Quarantine is empty" <<<"$OUT" && fail "failed read reported as empty; got: $OUT"
+
+rm -rf "$READ_Q"
+
 echo "PASS: vaultkeeper-resolve-quarantine"
