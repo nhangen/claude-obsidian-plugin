@@ -153,7 +153,44 @@ for LIB in \
       [ ! -e "$PM/outside-dir/rel.md" ] || fail "swap wrote through relative symlinked parent directory"
     )
 
-    rm -rf "$PM/sym-parent" "$PM/outside-dir"
+    # Two-hop shape: the *last* parent component is a real directory, so a guard that only
+    # looked at dirname-of-the-target would wave it through and the mv would land outside
+    # the vault. The walk has to keep going up until the symlink is found (#249).
+    mkdir -p "$PM/realdir/inner" "$PM/realdir/sym-parent/outside"
+    ln -s "../sym-parent" "$PM/realdir/inner/sym"
+    PT_HOP="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'two-hop\n' > "$PT_HOP"
+    if HOP_ERR="$(keeper_swap_or_clean "$PT_HOP" "$PM/realdir/inner/sym/outside/note.md" 2>&1)"; then
+      fail "swap accepted target under a symlinked grandparent ($LIB)"
+    fi
+    grep -qF "parent directory is a symlink" <<<"$HOP_ERR" || fail "two-hop parent symlink rejection message missing; got: $HOP_ERR"
+    [ ! -e "$PT_HOP" ] || fail "staged temp was not discarded on two-hop parent symlink rejection"
+    [ ! -e "$PM/realdir/sym-parent/outside/note.md" ] || fail "swap wrote through a symlinked grandparent directory"
+
+    # Dangling symlinked parent: nothing to resolve, so the last two guards above do not
+    # apply — the walk must refuse on the link itself rather than failing later at the mv
+    # with a less actionable message, and still discard the temp (#249).
+    ln -s "$PM/nowhere" "$PM/deadlink"
+    PT_DEAD="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'dangling-parent\n' > "$PT_DEAD"
+    if DEAD_ERR="$(keeper_swap_or_clean "$PT_DEAD" "$PM/deadlink/note.md" 2>&1)"; then
+      fail "swap accepted a target under a dangling symlinked parent ($LIB)"
+    fi
+    grep -qF "parent directory is a symlink" <<<"$DEAD_ERR" || fail "dangling parent symlink rejection message missing; got: $DEAD_ERR"
+    [ ! -e "$PT_DEAD" ] || fail "staged temp was not discarded on dangling parent symlink rejection"
+    [ ! -e "$PM/nowhere/note.md" ] || fail "swap created a file under a dangling symlinked parent"
+
+    # Control: the refusal above must be the guard and not the filesystem. The same body of
+    # work through an equivalent real path has to succeed, so a future edit that rejects
+    # everything cannot pass these arms.
+    mkdir -p "$PM/realdir/inner/plain"
+    PT_OK="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'plain-path\n' > "$PT_OK"
+    keeper_swap_or_clean "$PT_OK" "$PM/realdir/inner/plain/note.md" \
+      || fail "swap refused a target whose parent chain is all real directories ($LIB)"
+    [ "$(cat "$PM/realdir/inner/plain/note.md")" = plain-path ] || fail "control swap did not write the target"
+
+    rm -rf "$PM/sym-parent" "$PM/outside-dir" "$PM/realdir" "$PM/deadlink"
   )
 done
 
