@@ -54,7 +54,7 @@ or canary an installed release explicitly, set
 outside this lifecycle change.
 
 The bundle includes a commit-capture consumer. The default pinned release
-`mcp-v0.2.0` provides exact-target append and the exact/prefix hash guard, so an
+`mcp-v0.3.0` provides exact-target append and the exact/prefix hash guard, so an
 explicit invocation can pass the local capability gate. Before writing,
 the consumer checks that the live server offers a compatible tool schema. It does
 not check the server's version number. The released contract alone does not change
@@ -143,7 +143,7 @@ The consumer remains default-unactivated. On an upgraded server, exact full hash
 skip and a strict short/full prefix relation blocks with `CONFLICT`; no arbitrary
 historical alias is treated as equivalent and the bundle performs no historical
 backfill. Old server releases and rollback to a pre-upgrade writer are unsupported
-for this migration. The default pin is `mcp-v0.2.0`, but
+for this migration. The default pin is `mcp-v0.3.0`, but
 `legacyHashInteroperability` remains `unproven` and capture remains disabled by
 default until the live canary and writer-ownership migration complete.
 

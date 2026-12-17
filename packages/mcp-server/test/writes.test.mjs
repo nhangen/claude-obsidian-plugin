@@ -299,6 +299,74 @@ test("stdio server executes obsidian_keeper_save tool call", async (t) => {
   assert.equal(localWithoutKey.result.structuredContent.idempotency_key, "");
 });
 
+// date/tags reach the note as frontmatter, and the two characters that would
+// corrupt the rendered YAML list are refused before the vault is touched.
+test("stdio server passes obsidian_keeper_save date and tags to the keeper", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+
+  t.after(async () => {
+    if (!server.child.killed) server.child.stdin.end();
+    await once(server.child, "close").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const saved = await server.request({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: {
+        title: "Tagged Note", body: "Sample body content", resolved: true, folder_hint: "Inbox",
+        date: "2026-03-15", tags: ["alpha", "beta two"], idempotency_key: "save-tags-1", request_id: "request-save-tags-1",
+      },
+    },
+  }, 2);
+  assert.equal(saved.result.isError, false);
+  assert.equal(saved.result.structuredContent.status, "committed");
+  const note = await readFile(join(vaultPath, "Inbox", "Tagged Note.md"), "utf8");
+  assert.match(note, /^---\n(?:.*\n)*?tags: \[alpha, beta-two\]\n(?:.*\n)*?---/);
+  assert.match(note, /^---\n(?:.*\n)*?date: 2026-03-15\n(?:.*\n)*?---/);
+
+  for (const [label, tag] of [["comma", "a,b"], ["open bracket", "a["], ["close bracket", "a]"]]) {
+    const rejected = await server.request({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "obsidian_keeper_save",
+        arguments: { title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox", tags: [tag], idempotency_key: `save-bad-${label}`, request_id: `request-bad-${label}` },
+      },
+    }, 10);
+    assert.equal(rejected.result.isError, true, `${label} in a tag must be rejected`);
+    await assert.rejects(access(join(vaultPath, `Bad ${label}.md`)), `${label} in a tag still reached the vault`);
+    // Same check over the folder the server derives the target from.
+    const inbox = await readdir(join(vaultPath, "Inbox"));
+    assert.ok(!inbox.some((name) => name.toLowerCase().startsWith(`bad ${label}`)), `${label} in a tag still reached the vault: ${inbox.join(", ")}`);
+  }
+
+  const badDate = await server.request({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "Bad Date", body: "Rejected", resolved: true, folder_hint: "Inbox", date: "2026-02-30", idempotency_key: "save-bad-date", request_id: "request-bad-date" },
+    },
+  }, 11);
+  assert.equal(badDate.result.isError, true);
+  await assert.rejects(access(join(vaultPath, "Bad Date.md")));
+});
+
 test("stdio keeper save enforces resolved target semantics and input limits", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
