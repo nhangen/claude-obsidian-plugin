@@ -223,4 +223,107 @@ if [ ! -w "$V15/CEO/inbox.md" ]; then
   chmod 644 "$V15/CEO/inbox.md"
 fi
 
+# 17. A dangling CEO/inbox.md symlink is a refusal, not an absent inbox (#251). The old
+# `-f "$vault/CEO/inbox.md"` gate read a broken link as "no inbox" and skipped the
+# escalation with nothing logged, while the state write still recorded the transition —
+# so the clear->firing edge was consumed and the next tick, seeing no transition, never
+# escalated. The task was silently lost. A refusal must instead withhold state, exactly
+# as a live symlink does (#237), so the transition stays refirable.
+V17="$TMP/vault17"; mkdir -p "$V17/.vaultkeeper-quarantine" "$V17/CEO/alerts"
+OUT17="$TMP/outside17"; : > "$OUT17"
+ln -s "$OUT17" "$V17/CEO/inbox.md"
+echo c > "$V17/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+ERR17="$(keeper_monitor_tick "$V17" "" "test-host" 2>&1 >/dev/null)" \
+  && fail "dangling inbox symlink reported success"
+[ ! -s "$OUT17" ] || fail "dangling inbox symlink wrote through; sentinel has: $(cat "$OUT17")"
+grep -qF "is a symlink or does not resolve to itself" <<<"$ERR17" \
+  || fail "dangling inbox symlink was silent; got: $ERR17"
+[ ! -f "$(keeper_cache_dir "$V17")/monitor.state" ] \
+  || fail "state saved after a refused inbox; the transition would be eaten"
+[ -f "$V17/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "refused inbox suppressed the quarantine alert itself"
+
+# 17b. Once the link is repaired the withheld transition must still escalate, which is the
+# point of withholding state: the incident is published late rather than never.
+rm -f "$V17/CEO/inbox.md"; touch "$V17/CEO/inbox.md"
+keeper_monitor_tick "$V17" "" "test-host" || fail "repaired-inbox tick failed"
+grep -q "Resolve" "$V17/CEO/inbox.md" || fail "refused transition never refired after repair"
+
+# 18. An alert that cannot be staged is reported, not skipped (#251). `mktemp` inside
+# CEO/alerts is stubbed to fail, which is the shape a full or read-only alerts directory
+# takes in production; the previous `|| q_tmp=""` with no else branch dropped the alert
+# and the tick still reported success.
+V18="$TMP/vault18"; mkdir -p "$V18/.vaultkeeper-quarantine" "$V18/CEO/alerts" "$V18/CEO/inbox"
+echo c > "$V18/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+V18C="$(cd "$V18" && pwd -P)"
+S18="$(keeper_cache_dir "$V18")"
+# The stub kills every mktemp, not just the ones inside CEO/alerts, so the alerts staging
+# and the state staging both fail in this arm.
+mktemp() { return 1; }
+ERR18="$(keeper_monitor_tick "$V18" "" "test-host" 2>&1 >/dev/null)" \
+  && fail "unstageable alert reported success"
+grep -qF "cannot stage a temp file" <<<"$ERR18" || fail "unstageable quarantine alert was silent; got: $ERR18"
+[ ! -f "$V18C/CEO/alerts/vaultkeeper-quarantine.md" ] || fail "alert file appeared despite the staging failure"
+# The state write stages through the same mktemp, so the cache is unwritable in this arm
+# too and the state cannot exist. What the arm pins down is the reporting: the tick fails
+# and names the cause, and the failure survives even though the state branch returns from
+# inside the alerts failure it is reporting.
+grep -qF "monitor state not saved" <<<"$ERR18" || fail "unwritable cache was not reported; got: $ERR18"
+[ ! -f "$S18/monitor.state" ] || fail "state appeared despite an unwritable cache"
+# The alerts failure above set rc=1 before the state branch ran, so the status the tick
+# returns is the one that branch has to carry out. It used to be dropped: a `return "$rc"`
+# written inside the `|| { ... }` group of the staging command reported success once the
+# alerts block had already failed, which is #251's silent-success shape in a third place.
+rc18=0
+keeper_monitor_tick "$V18" "" "test-host" >/dev/null 2>&1 || rc18=$?
+[ "$rc18" -ne 0 ] || fail "tick returned 0 while both the alert and the state failed to stage"
+# The gap alert stages the same way, so it reports the same way. The second tick runs
+# against the state this tick could not write, so the growth transition is still live.
+CAND18="$(printf 'GAP\t%s\ttags\n' 1 2 3 4 5 6)"
+ERR18B="$(keeper_monitor_tick "$V18" "$CAND18" "test-host" 2>&1 >/dev/null)" \
+  && fail "unstageable gap alert reported success"
+grep -qF "cannot stage a temp file" <<<"$ERR18B" || fail "unstageable gaps alert was silent; got: $ERR18B"
+[ ! -f "$V18C/CEO/alerts/vaultkeeper-gaps.md" ] || fail "gaps alert appeared despite the staging failure"
+# The stub must not leak into the arms below. Do NOT snapshot/restore here: once the
+# stub above is defined, `declare -f mktemp | sed ...` renames the *stub* to mktemp_real,
+# so the restoring eval puts `return 1` back under the real name and every later arm
+# silently runs with a dead mktemp. `unset -f` drops the function so name lookup falls
+# through to /usr/bin/mktemp again, which is the only form that restores it.
+unset -f mktemp
+command -v mktemp | grep -q . || fail "mktemp stub was not removed"
+
+# 19. An inbox that exists but is not a regular file is named and failed, not skipped.
+# The old `[ -f ... ]` gate was false for a directory, so the escalation vanished with no
+# message and the transition was consumed. The fixture must make CEO/inbox.md itself a
+# non-regular file: a directory named CEO/inbox never makes the .md path exist at all,
+# which is arm 20's shape.
+V19="$TMP/vault19"; mkdir -p "$V19/.vaultkeeper-quarantine" "$V19/CEO/alerts" "$V19/CEO"
+echo c > "$V19/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+mkdir "$V19/CEO/inbox.md"
+# The quarantine file drives a clear -> firing transition, which is the only thing that
+# reaches an escalation site; CEO/alerts must exist because those sites live inside the
+# alerts block.
+ERR19="$(keeper_monitor_tick "$V19" "" "test-host" 2>&1 >/dev/null)" \
+  && fail "non-file inbox reported success"
+grep -qF "is not a regular file" <<<"$ERR19" || fail "non-file inbox was silent; got: $ERR19"
+! grep -qF "alert destinations refused" <<<"$ERR19" \
+  || fail "a non-file inbox reported as a refusal; got: $ERR19"
+[ -f "$V19/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "a non-file inbox suppressed the alert that does not depend on it"
+# A failure, not a refusal: the state is still written so the incident is not refired as
+# fresh every tick, unlike the symlink refusal above.
+[ -f "$(keeper_cache_dir "$V19")/monitor.state" ] || fail "state withheld for a non-file inbox"
+
+# 20. The one legitimate skip: an absent inbox escalates nothing and says nothing, so the
+# control for arms 17-19 stays quiet. Driven by a quarantine transition, the same shape
+# those arms use, so the only difference between them is the inbox.
+V20="$TMP/vault20"; mkdir -p "$V20/.vaultkeeper-quarantine" "$V20/CEO/alerts" "$V20/CEO"
+echo c > "$V20/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+OUT20="$(keeper_monitor_tick "$V20" "" "test-host" 2>&1)" \
+  || fail "absent inbox must not fail the tick"
+[ -z "$OUT20" ] || fail "absent inbox produced output: $OUT20"
+[ -f "$V20/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "absent inbox suppressed the alert that does not depend on it"
+[ -f "$(keeper_cache_dir "$V20")/monitor.state" ] || fail "absent inbox withheld state"
+
 echo "PASS: vaultkeeper-monitor"

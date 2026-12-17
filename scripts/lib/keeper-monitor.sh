@@ -25,6 +25,34 @@ _km_inbox_guarded() {
   [ "$leaf" = "$canonical/CEO" ] || return 1
 }
 
+# Escalation to CEO/inbox.md is conditional on the inbox existing, so that gate has to
+# classify the destination instead of just answering yes/no. `-f` alone reads a dangling
+# symlink as "absent" and skips the escalation with no message at all, while the state
+# write that follows still records the transition (#251) — so the clear->firing edge is
+# consumed and the next tick, which sees no transition, never escalates. A task that was
+# never published looks identical to one that was.
+# Returns 0 to escalate, 2 for a destination that exists but is not a usable file, 3 for
+# a symlinked one — the guard's territory, withheld like any other refusal — and 1 for an
+# inbox that is genuinely absent, the one legitimate no-escalation.
+_km_inbox_gate() {
+  local inbox="$1"
+  # -L before -f: a dangling symlink fails -f and would otherwise take the absent branch.
+  # Whether the link is broken does not matter to the guard — a dead link is refused as
+  # loudly as a live one, so the state above the append is withheld and the transition
+  # stays refirable rather than being consumed by a tick that published nothing.
+  if [ -L "$inbox" ]; then
+    _km_inbox_refuse "$inbox"
+    return 3
+  fi
+  [ -e "$inbox" ] || return 1
+  # Present but not a regular file: a directory, a device, a FIFO. The append would fail
+  # with a cause worth reporting, so report it rather than dropping the task.
+  [ -f "$inbox" ] || {
+    printf 'vaultkeeper: monitor inbox escalation failed; %s is not a regular file\n' "$inbox" >&2
+    return 2
+  }
+}
+
 _km_alerts_guarded() {
   local canonical="$1" resolved
   resolved="$(cd "$canonical/CEO/alerts" 2>/dev/null && pwd -P)" || {
@@ -92,11 +120,21 @@ _km_iso8601() {
 # and is unaffected.
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
-  local cache_dir state_file now now_iso rc=0
+  # rc is the tick's running result and must stay the last name bound here: a `local`
+  # statement returns 0, so the alerts block below — which sets rc=1 and then declares its
+  # own locals — only survives when nothing rebinds rc after it. erc is the per-branch
+  # scratch used by the inbox gate, empty at entry so a stale `erc=$?` from an earlier
+  # branch cannot be read as a live result.
+  local cache_dir state_file now now_iso rc=0 erc
+  # alert_failed records that an alert could not be published (#251). Every site that sets
+  # it also sets rc=1, so the tick reports failure; the flag exists because rc alone does
+  # not say why, and because the state write below used to return a literal 0 and discard
+  # it. Keep rc the last name bound in the head above: a later `local` would rebind it.
+  local alert_failed=0
   cache_dir="$(keeper_cache_dir "$vault")" || {
-    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return 0; }
+    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return "$rc"; }
   mkdir -p "$cache_dir" || {
-    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return 0; }
+    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return "$rc"; }
   state_file="$cache_dir/monitor.state"
   now="$(now_epoch)"
   now_iso="$(_km_iso8601)"
@@ -171,7 +209,7 @@ keeper_monitor_tick() {
   # 5. Alerting: gated strictly on $vault/CEO/alerts being a real directory under
   # the canonical vault (#237) — a symlinked CEO/alerts publishing outside is
   # refused as a whole rather than followed component by component.
-  local canonical="" refused_writes=0 erc
+  local canonical="" refused_writes=0
   canonical="$(cd "$vault" 2>/dev/null && pwd -P)" || canonical=""
   if [ -d "$vault/CEO/alerts" ]; then
     if [ -z "$canonical" ]; then
@@ -189,8 +227,18 @@ keeper_monitor_tick() {
     if [ "$q_transition" -eq 1 ] || [ "$new_q_status" = "firing" ]; then
       local q_alert_file="$vault/CEO/alerts/vaultkeeper-quarantine.md"
       local q_tmp
+      # An alert that cannot be staged is a failed publication, not a quiet skip. The
+      # previous `|| q_tmp=""` with no else branch dropped the alert, and because the
+      # escalation below is gated on the transition rather than on the file, the state
+      # write still consumed it — the incident went unpublished with nothing logged.
       q_tmp="$(mktemp "$vault/CEO/alerts/.qalert-XXXXXX" 2>/dev/null)" || q_tmp=""
-      if [ -n "$q_tmp" ]; then
+      if [ -z "$q_tmp" ]; then
+        # rc, not a refusal: the alerts directory itself resolved and passed the guard,
+        # so this is a local staging failure and the state must still be written — a
+        # transition withheld here would be refired as a fresh incident every tick.
+        printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
+        alert_failed=1; rc=1
+      else
         {
           cat <<EOF
 ---
@@ -219,11 +267,20 @@ EOF
         keeper_swap_or_clean "$q_tmp" "$q_alert_file" || rc=1
       fi
 
-      # Escalate to inbox.md strictly on clear -> firing transition
-      if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
-        _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
-          "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+      # Escalate to inbox.md strictly on clear -> firing transition. The destination is
+      # classified rather than tested with -f (#251): a dangling symlink is a refusal and
+      # withholds state, a non-file is a failure, and only an absent inbox skips quietly.
+      if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ]; then
+        _km_inbox_gate "$vault/CEO/inbox.md" || erc=$?
+        case "${erc:-0}" in
+          0)
+            _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
+              "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
+              || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+            ;;
+          3) rc=1; refused_writes=1 ;;
+          2) rc=1 ;;
+        esac
       fi
     fi
 
@@ -231,8 +288,12 @@ EOF
     if [ "$scope" != "quarantine-only" ] && { [ "$gap_transition" -eq 1 ] || [ "$new_gap_status" = "firing" ]; }; then
       local gap_alert_file="$vault/CEO/alerts/vaultkeeper-gaps.md"
       local g_tmp
+      # Same as the quarantine alert above: an unstaged alert is reported (#251).
       g_tmp="$(mktemp "$vault/CEO/alerts/.galert-XXXXXX" 2>/dev/null)" || g_tmp=""
-      if [ -n "$g_tmp" ]; then
+      if [ -z "$g_tmp" ]; then
+        printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
+        alert_failed=1; rc=1
+      else
         {
           cat <<EOF
 ---
@@ -259,11 +320,19 @@ EOF
         keeper_swap_or_clean "$g_tmp" "$gap_alert_file" || rc=1
       fi
 
-      # Escalate to inbox.md strictly on clear -> firing transition
-      if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
-        _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
-          "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+      # Escalate to inbox.md strictly on clear -> firing transition, with the same
+      # destination classification as the quarantine escalation (#251).
+      if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ]; then
+        _km_inbox_gate "$vault/CEO/inbox.md" || erc=$?
+        case "${erc:-0}" in
+          0)
+            _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
+              "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
+              || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+            ;;
+          3) rc=1; refused_writes=1 ;;
+          2) rc=1 ;;
+        esac
       fi
     fi
   fi
@@ -276,8 +345,15 @@ EOF
     return "$rc"
   fi
   local s_tmp
-  s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)" || {
-    printf 'vaultkeeper: monitor state not saved: cannot write %s\n' "$cache_dir" >&2; return 0; }
+  # An unstaged state write is a reported failure, never a quiet success (#251). The
+  # cache being unwritable means an alert that could not be staged has no record
+  # anywhere, so reporting the tick clean would call it done while the incident was
+  # published nowhere. `rc` is returned rather than a literal 0 so the alerts block's
+  # failure above — which sets rc=1 before this branch runs — survives to the caller.
+  if ! s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)"; then
+    printf 'vaultkeeper: monitor state not saved: cannot write %s\n' "$cache_dir" >&2
+    return "$rc"
+  fi
   {
     printf 'quarantine_status=%s\n' "$new_q_status"
     printf 'quarantine_count=%s\n' "$cur_q_count"
