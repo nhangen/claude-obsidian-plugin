@@ -638,4 +638,38 @@ grep -q 'ignoring non-numeric keeper_interval_secs' "$NVOUT" \
 [ -f "$NV2/Librarian.md" ] \
   || fail "a bad interval cost the tick its digest; got: $(cat "$NVOUT")"
 
+check_interval_tick() {
+  local interval="$1" expected="$2" fallback="${3:-}" vault cfg out
+  vault="$(mktemp -d "$TMP/interval-XXXXXX")"
+  cfg="$vault.local.md"
+  mkdir -p "$vault/Inbox" "$vault/.vaultkeeper"
+  printf '%s\n' "$(( $(date +%s) - 1500 ))" > "$vault/.vaultkeeper/.keeper-claim-ml-1"
+  cat > "$cfg" <<EOF
+---
+vault_path: $vault
+keeper_host_priority: ml-1 mbp
+keeper_interval_secs: $interval
+---
+EOF
+  out="$(OBSIDIAN_LOCAL_MD="$cfg" run_tick mbp 2>&1)" \
+    || fail "tick aborted for keeper_interval_secs=$interval: $out"
+  grep -Fxq "vaultkeeper: $expected" <<< "$out" \
+    || fail "unexpected tick outcome for keeper_interval_secs=$interval: $out"
+  if [ -n "$fallback" ]; then
+    grep -Fq 'ignoring out-of-range keeper_interval_secs; using 900' <<< "$out" \
+      || fail "out-of-range keeper_interval_secs=$interval did not report its fallback: $out"
+  elif grep -Fq 'ignoring ' <<< "$out"; then
+    fail "valid keeper_interval_secs=$interval fell back to the default: $out"
+  fi
+}
+
+check_interval_tick 008 'scan complete (mbp)'
+check_interval_tick '"0900"' 'mbp defers to ml-1'
+# A 1500-second-old claim is live for decimal 1000s and stale for octal 01000s.
+check_interval_tick 01000 'mbp defers to ml-1'
+check_interval_tick 4611686018427387903 'mbp defers to ml-1'
+check_interval_tick 4611686018427387904 'mbp defers to ml-1' fallback
+check_interval_tick 9223372036854775807 'mbp defers to ml-1' fallback
+check_interval_tick 18446744073709551617 'mbp defers to ml-1' fallback
+
 echo "PASS: vaultkeeper-tick"

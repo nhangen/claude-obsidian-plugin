@@ -42,11 +42,20 @@ INTERVAL="$(cfg_val keeper_interval_secs)"; INTERVAL="${INTERVAL:-900}"
 # an invalid operand would kill the tick before the scan, which is the silent-stop
 # shape this reader exists to remove. Fall back to the default and say so.
 case "$INTERVAL" in
-  ''|*[!0-9]*)
+  ''|*[!0123456789]*)
     printf 'vaultkeeper: ignoring non-numeric keeper_interval_secs (%s); using 900\n' "$INTERVAL" >&2
     INTERVAL=900
     ;;
 esac
+INTERVAL="${INTERVAL#"${INTERVAL%%[!0]*}"}"
+INTERVAL="${INTERVAL:-0}"
+# Compare as decimal text before Bash's signed 64-bit arithmetic can wrap.
+MAX_INTERVAL=4611686018427387903  # (2^63 - 1) / 2, rounded down
+if [ "${#INTERVAL}" -gt "${#MAX_INTERVAL}" ] ||
+  { [ "${#INTERVAL}" -eq "${#MAX_INTERVAL}" ] && LC_ALL=C [ "$INTERVAL" \> "$MAX_INTERVAL" ]; }; then
+  printf 'vaultkeeper: ignoring out-of-range keeper_interval_secs; using 900\n' >&2
+  INTERVAL=900
+fi
 MAXAGE=$(( INTERVAL * 2 ))
 HOST="${VAULTKEEPER_HOST:-$(hostname -s)}"
 LEASE="$VAULT/.vaultkeeper"
