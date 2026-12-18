@@ -299,6 +299,98 @@ test("stdio server executes obsidian_keeper_save tool call", async (t) => {
   assert.equal(localWithoutKey.result.structuredContent.idempotency_key, "");
 });
 
+test("stdio server passes obsidian_keeper_save date and tags to the keeper", async (t) => {
+  const { root, vaultPath, configPath } = await createFixtureVault();
+  const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
+
+  t.after(async () => {
+    if (!server.child.killed) server.child.stdin.end();
+    await once(server.child, "close").catch(() => {});
+    await rm(root, { recursive: true, force: true });
+  });
+
+  await server.request({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1.0" } },
+  }, 1);
+  server.notification({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const saved = await server.request({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: {
+        title: "Tagged Note", body: "Sample body content", resolved: true, folder_hint: "Inbox",
+        date: "2026-03-15", tags: ["alpha", "beta two"], idempotency_key: "save-tags-1", request_id: "request-save-tags-1",
+      },
+    },
+  }, 2);
+  assert.equal(saved.result.isError, false);
+  assert.equal(saved.result.structuredContent.status, "committed");
+  const note = await readFile(join(vaultPath, "Inbox", "Tagged Note.md"), "utf8");
+  assert.match(note, /^---\n(?:.*\n)*?tags: \[alpha, beta-two\]\n(?:.*\n)*?---/);
+  assert.match(note, /^---\n(?:.*\n)*?date: 2026-03-15\n(?:.*\n)*?---/);
+
+  const invalidTags = [
+    ["comma", "a,b"],
+    ["open-bracket", "a["],
+    ["close-bracket", "a]"],
+    ["nul", "a\u0000b"],
+    ["newline", "a\nb"],
+    ["tab", "a\tb"],
+    ["unit-separator", "a\u001fb"],
+    ["delete", "a\u007fb"],
+  ];
+  const inbox = join(vaultPath, "Inbox");
+  for (const [index, [label, tag]] of invalidTags.entries()) {
+    await t.test(`rejects a tag containing ${label}`, async () => {
+      const inboxBefore = (await readdir(inbox)).sort();
+      const id = index + 10;
+      const requestId = `request-bad-${label}`;
+      const idempotencyKey = `save-bad-${label}`;
+      const rejected = await server.request({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: {
+          name: "obsidian_keeper_save",
+          arguments: {
+            title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox",
+            tags: [tag], idempotency_key: idempotencyKey, request_id: requestId,
+          },
+        },
+      }, id);
+      assert.equal(rejected.result.isError, true);
+      const outcome = rejected.result.structuredContent;
+      assert.equal(outcome.request_id, requestId);
+      assert.equal(outcome.idempotency_key, idempotencyKey);
+      assert.equal(outcome.status, "failed");
+      assert.equal(outcome.error_code, "INVALID_INPUT");
+      assert.match(JSON.parse(rejected.result.content[0].text).detail, /^tags: Invalid string/);
+      assert.deepEqual((await readdir(inbox)).sort(), inboxBefore);
+    });
+  }
+
+  const badDate = await server.request({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: { title: "Bad Date", body: "Rejected", resolved: true, folder_hint: "Inbox", date: "2026-02-30", idempotency_key: "save-bad-date", request_id: "request-bad-date" },
+    },
+  }, 3);
+  assert.equal(badDate.result.isError, true);
+  assert.equal(badDate.result.structuredContent.request_id, "request-bad-date");
+  assert.equal(badDate.result.structuredContent.error_code, "INVALID_INPUT");
+  assert.match(JSON.parse(badDate.result.content[0].text).detail, /^date: date must be a valid calendar date$/);
+  await assert.rejects(access(join(inbox, "Bad Date.md")), { code: "ENOENT" });
+});
+
 test("stdio keeper save enforces resolved target semantics and input limits", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath);
