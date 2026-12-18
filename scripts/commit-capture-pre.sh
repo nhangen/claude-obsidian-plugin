@@ -80,7 +80,9 @@ if [ -n "$REPO_DIR" ]; then
   case "$SHA" in
     *[!0-9a-f]*|'') SHA="none" ;;
   esac
-  BRANCH=$(git -C "$REPO_DIR" symbolic-ref --quiet --short HEAD 2>/dev/null) || BRANCH=""
+  if BRANCH_REF=$(git -C "$REPO_DIR" symbolic-ref --quiet HEAD 2>/dev/null) && [[ "$BRANCH_REF" == refs/heads/* ]]; then
+    BRANCH="${BRANCH_REF#refs/heads/}"
+  fi
 elif [ -z "$INTENT" ]; then
   # Nothing resolved and the command named nothing, so there is no repository this
   # snapshot could be *about*. Writing one anyway produced a sha that matches no
