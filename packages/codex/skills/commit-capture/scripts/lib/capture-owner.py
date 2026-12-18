@@ -1364,24 +1364,11 @@ def repository_contains(root, path):
     return False
 
 
-def check_excluded_repository(current, repo):
-    """Refuse a repository that overlaps a configured exclusion."""
-    exclusions = [excluded_path(e) for e in current.get("excluded_projects", [])]
-    if not exclusions:
-        return
+def repository_git(repo, *arguments):
     try:
         found = subprocess.run(
-            [
-                "git",
-                "-C",
-                repo,
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ],
+            ["git", "-C", repo, *arguments],
             capture_output=True,
-            text=True,
             env=repository_environment(),
             check=False,
             timeout=5,
@@ -1394,27 +1381,118 @@ def check_excluded_repository(current, repo):
         raise OwnershipError(
             "git could not be run for --repo; nothing captured"
         ) from error
-    lines = found.stdout.splitlines()
-    if found.returncode or len(lines) != 2:
-        detail = found.stderr.strip().splitlines()[:1]
-        raise OwnershipError(
-            ": ".join(["repository identity unavailable; nothing captured", *detail])
-        )
-    locations = [canonical_path(line) for line in lines]
+    if found.returncode:
+        message = "repository identity unavailable; nothing captured"
+        if b"not a git repository" in found.stderr:
+            message += ": not a git repository"
+        raise OwnershipError(message)
+    return found.stdout
+
+
+def repository_path(raw, *, strict=False):
+    path = Path(os.fsdecode(raw))
+    if b"\0" in raw or not path.is_absolute():
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    location = canonical_path(path, strict=strict)
+    if strict and not location.is_dir():
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    return location
+
+
+def repository_git_path(repo, flag):
+    stdout = repository_git(repo, "rev-parse", "--path-format=absolute", flag)
+    if not stdout.endswith(b"\n"):
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    return repository_path(stdout[:-1], strict=True)
+
+
+def repository_locations(repo):
+    requested_root = repository_git_path(repo, "--show-toplevel")
+    common = repository_git_path(repo, "--git-common-dir")
+    locations = [requested_root, common]
+    stdout = repository_git(repo, "worktree", "list", "--porcelain", "-z")
+    records = stdout.split(b"\0\0")
+    if len(records) < 2 or records[-1]:
+        raise OwnershipError("repository worktree identity unavailable; nothing captured")
+    for index, record in enumerate(records[:-1]):
+        header, separator, attributes = record.partition(b"\0")
+        if not separator or not header.startswith(b"worktree "):
+            raise OwnershipError(
+                "repository worktree identity unavailable; nothing captured"
+            )
+        root = repository_path(header[len(b"worktree "):])
+        if index == 0 and b"bare" not in attributes.split(b"\0"):
+            try:
+                # With a separate Git directory, Git can list the metadata as
+                # the primary entry even though the primary checkout is elsewhere.
+                if (
+                    root.samefile(common)
+                    and not repository_git_path(repo, "--git-dir").samefile(common)
+                ):
+                    raise OwnershipError(
+                        "repository primary worktree identity unavailable; nothing captured"
+                    )
+            except OSError as error:
+                raise OwnershipError(
+                    "repository primary worktree identity unavailable; nothing captured"
+                ) from error
+        locations.append(root)
+    return common, dict.fromkeys(locations)
+
+
+def primary_git_pointer_matches(path, common):
+    # Match Git's gitfile size limit and line ending handling.
+    limit = 1024 * 1024
+    prefix = b"gitdir: "
+    for ancestor in (path, *path.parents):
+        pointer = ancestor / ".git"
+        try:
+            if not pointer.is_file():
+                continue
+            descriptor = os.open(pointer, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    continue
+                content = stream.read(limit + 1)
+            if len(content) > limit or not content.startswith(prefix):
+                continue
+            target = content[len(prefix):].rstrip(b"\r\n")
+            if (
+                target
+                and b"\0" not in target
+                and (ancestor / os.fsdecode(target)).samefile(common)
+            ):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise OwnershipError(
+                "cannot compare --repo with an excluded folder; nothing captured"
+            ) from error
+    return False
+
+
+def check_excluded_repository(current, repo):
+    """Refuse a repository that overlaps a configured exclusion."""
+    exclusions = [excluded_path(e) for e in current.get("excluded_projects", [])]
+    if not exclusions:
+        return
+    common, locations = repository_locations(repo)
     for location in locations:
         for excluded in exclusions:
             if repository_contains(excluded, location):
                 raise CaptureUnavailable(
                     "Obsidian capture excluded for this repository; nothing captured"
                 )
-    for location in locations:
-        for excluded in exclusions:
-            if repository_contains(location, excluded):
-                raise CaptureUnavailable(
-                    "Obsidian capture withheld: the configured folder is excluded but "
-                    "sits inside this repository; update or remove the configured "
-                    "exclusion to resume capture, nothing captured"
-                )
+    for excluded in exclusions:
+        if any(repository_contains(location, excluded) for location in locations) or (
+            primary_git_pointer_matches(excluded, common)
+        ):
+            raise CaptureUnavailable(
+                "Obsidian capture withheld: the configured folder is excluded but "
+                "sits inside this repository; update or remove the configured "
+                "exclusion to resume capture, nothing captured"
+            )
 
 
 def setup_profile(home):
