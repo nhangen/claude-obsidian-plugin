@@ -214,6 +214,15 @@ class ActivationTest(unittest.TestCase):
             PYTHONDONTWRITEBYTECODE="1",
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
+            # The two overrides above strip every identity source, so a fixture
+            # that runs an admitted `git commit` fails with "Author identity
+            # unknown" on a runner without a global ident rather than testing
+            # anything about capture (#296). Fixtures commit through the
+            # environment, never through config the suite must remember to set.
+            GIT_AUTHOR_NAME="Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
         )
         for kind in ("STATE", "CONFIG", "DATA", "CACHE"):
             self.env["XDG_" + kind + "_HOME"] = str(runtime_home / kind.lower())
