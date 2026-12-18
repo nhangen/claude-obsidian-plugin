@@ -559,14 +559,117 @@ vault_path: $DV
 keeper_host_priority: ml-1
 keeper_interval_secs: 900
 ---
+
+Example, do not copy:
+frontmatter_required: nonexistent_key
 EOF
 OBSIDIAN_LOCAL_MD="$DCFG" VAULTKEEPER_HOST="ml-1" \
   bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >/dev/null 2>&1
 if grep -q 'onlytags.md' "$DV/Librarian.md"; then
-  fail "onlytags.md was reported as a gap when required keys defaulted to tags"
+  fail "a body example supplied frontmatter_required in place of the tags default"
 fi
 if ! grep -q 'onlytype.md' "$DV/Librarian.md"; then
   fail "onlytype.md was not reported as a gap when required keys defaulted to tags"
 fi
+
+# --- tick settings go through the shared frontmatter reader (#239) ---
+# The tick read its config with a local grep/sed. That reader kept YAML quotes
+# and inline comments as literal path characters, so `vault_path: "/vaults/main"`
+# made the tick print `vault not found: "/vaults/main"` and exit 0 — maintenance
+# stops running while cron reports success. The parser tests already pinned these
+# forms; this pins that the production entry point uses the parser.
+QV="$TMP/quotedvault"; mkdir -p "$QV/Inbox"
+printf -- '---\ntags: [x]\ntype: note\n---\nbody\n' > "$QV/clean.md"
+printf -- '---\ntags: [x]\n---\nbody\n' > "$QV/gap.md"
+QCFG="$TMP/quoted.local.md"
+cat > "$QCFG" <<EOF
+---
+vault_path: "$QV"  # quoted, and commented
+frontmatter_required: "tags type"
+keeper_host_priority: ml-1 mbp
+keeper_interval_secs: 900  # fifteen minutes
+---
+EOF
+QOUT="$TMP/quoted.out"
+set +e
+OBSIDIAN_LOCAL_MD="$QCFG" VAULTKEEPER_HOST="ml-1" \
+  bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >"$QOUT" 2>&1
+QRC=$?
+set -e
+[ "$QRC" -eq 0 ] || fail "the tick aborted on a quoted vault_path (rc=$QRC); got: $(cat "$QOUT")"
+if grep -q 'vault not found' "$QOUT"; then
+  fail "the tick read the quotes as path characters: $(cat "$QOUT")"
+fi
+[ -f "$QV/Librarian.md" ] \
+  || fail "a quoted vault_path stopped maintenance; got: $(cat "$QOUT")"
+# The interval carried a trailing comment. Under `set -e` the arithmetic below
+# would have killed the tick before the scan, so its presence is what makes this
+# arm about the reader rather than about the path.
+grep -q 'scan complete' "$QOUT" \
+  || fail "the tick did not reach the scan with a commented keeper_interval_secs; got: $(cat "$QOUT")"
+# frontmatter_required arrived quoted; the quotes must not become a required key.
+grep -q 'gap.md' "$QV/Librarian.md" \
+  || fail "the quoted frontmatter_required did not surface the gap; got: $(cat "$QV/Librarian.md")"
+if grep -q 'clean.md' "$QV/Librarian.md"; then
+  fail "a quoted frontmatter_required turned into a bogus required key and flagged a clean note"
+fi
+
+# A non-numeric interval is a config error, not an arithmetic abort. `set -e` plus
+# an invalid operand killed the tick before the scan — the same silent-stop shape.
+NV2="$TMP/badintervaltick"; mkdir -p "$NV2/Inbox"
+printf -- '---\ntags: [x]\n---\nbody\n' > "$NV2/n.md"
+NVC="$TMP/badinterval.local.md"
+cat > "$NVC" <<EOF
+---
+vault_path: $NV2
+keeper_host_priority: ml-1
+keeper_interval_secs: soon
+---
+EOF
+NVOUT="$TMP/badinterval.out"
+set +e
+OBSIDIAN_LOCAL_MD="$NVC" VAULTKEEPER_HOST="ml-1" \
+  bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >"$NVOUT" 2>&1
+NVRC=$?
+set -e
+[ "$NVRC" -eq 0 ] || fail "a non-numeric interval aborted the tick (rc=$NVRC); got: $(cat "$NVOUT")"
+grep -q 'ignoring non-numeric keeper_interval_secs' "$NVOUT" \
+  || fail "the bad interval was swallowed silently; got: $(cat "$NVOUT")"
+[ -f "$NV2/Librarian.md" ] \
+  || fail "a bad interval cost the tick its digest; got: $(cat "$NVOUT")"
+
+check_interval_tick() {
+  local interval="$1" expected="$2" fallback="${3:-}" vault cfg out
+  vault="$(mktemp -d "$TMP/interval-XXXXXX")"
+  cfg="$vault.local.md"
+  mkdir -p "$vault/Inbox" "$vault/.vaultkeeper"
+  printf '%s\n' "$(( $(date +%s) - 1500 ))" > "$vault/.vaultkeeper/.keeper-claim-ml-1"
+  cat > "$cfg" <<EOF
+---
+vault_path: $vault
+keeper_host_priority: ml-1 mbp
+keeper_interval_secs: $interval
+---
+EOF
+  out="$(OBSIDIAN_LOCAL_MD="$cfg" run_tick mbp 2>&1)" \
+    || fail "tick aborted for keeper_interval_secs=$interval: $out"
+  grep -Fxq "vaultkeeper: $expected" <<< "$out" \
+    || fail "unexpected tick outcome for keeper_interval_secs=$interval: $out"
+  if [ -n "$fallback" ]; then
+    grep -Fq 'ignoring out-of-range keeper_interval_secs; using 900' <<< "$out" \
+      || fail "out-of-range keeper_interval_secs=$interval did not report its fallback: $out"
+  elif grep -Fq 'ignoring ' <<< "$out"; then
+    fail "valid keeper_interval_secs=$interval fell back to the default: $out"
+  fi
+}
+
+check_interval_tick 008 'scan complete (mbp)'
+check_interval_tick '"0900"' 'mbp defers to ml-1'
+# A 1500-second-old claim is live for decimal 1000s and stale for octal 01000s.
+check_interval_tick 01000 'mbp defers to ml-1'
+check_interval_tick 4611686018427387903 'mbp defers to ml-1'
+check_interval_tick 4611686018427387904 'mbp defers to ml-1' fallback
+check_interval_tick 9223372036854775807 'mbp defers to ml-1' fallback
+check_interval_tick 18446744073709551617 'mbp defers to ml-1' fallback
 
 echo "PASS: vaultkeeper-tick"
