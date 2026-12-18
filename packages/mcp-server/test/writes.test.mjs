@@ -339,6 +339,11 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
     ["comma", "a,b"],
     ["open-bracket", "a["],
     ["close-bracket", "a]"],
+    ["nul", "a\u0000b"],
+    ["newline", "a\nb"],
+    ["tab", "a\tb"],
+    ["unit-separator", "a\u001fb"],
+    ["delete", "a\u007fb"],
   ];
   const inbox = join(vaultPath, "Inbox");
   for (const [index, [label, tag]] of invalidTags.entries()) {
