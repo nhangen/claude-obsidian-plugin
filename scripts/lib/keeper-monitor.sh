@@ -34,170 +34,130 @@ _km_alerts_guarded() {
   [ "$resolved" = "$canonical/CEO/alerts" ] || return 1
 }
 
-# Two ticks can both see the line missing and both append it, so the check is
-# repeated under the keeper lock (#190). Returns 2 when the append itself fails, which
-# keeper_with_lock passes through, and 3 when the destination fails the guard under
-# the lock; its own 1 means the lock was never taken.
+# An empty pattern selects exact task matching for replay.
 _km_append_task_under_lock() {
   local canonical="$1" inbox="$2" pattern="$3" item="$4"
-  # Re-guard under the lock: the pre-lock check crosses the acquire-wait window.
   _km_destination_resolves_under_vault "$canonical" "$inbox" || return 3
-  grep -qE "$pattern" "$inbox" 2>/dev/null && return 0
+  if [ -n "$pattern" ]; then
+    grep -qE -- "$pattern" "$inbox" 2>/dev/null && return 0
+  else
+    grep -qFx -- "$item" "$inbox" 2>/dev/null && return 0
+  fi
   printf '\n%s\n' "$item" >> "$inbox" || return 2
 }
 
-# The inbox is only ever appended under the vault lock. When the lock cannot be taken
-# the task is parked in a per-vault pending queue (#238) and replayed by a later tick,
-# because a cooperating writer that holds the lock may still be holding a staged older
-# copy of CEO/inbox.md: publishing that copy over an unlocked append silently drops the
-# escalation, and this tick has already recorded the transition that produced it, so no
-# later tick would re-derive it.
-#
-# Returns 3 when the destination is refused, 1 when the append or the park itself fails,
-# and 2 when the task is parked for a later tick.
-#
-# Every exit is an explicit `return`: a trailing `[ ... ] && return N` makes the test the
-# function's status, so a passed test would report 0 and a failed one would fall through —
-# and here the two codes a caller distinguishes (1 vs 2) are exactly the ones a condition
-# could silently re-map.
+# Returns 1 for an append failure, 2 for a durable deferral, 3 for a refused
+# destination, and 4 when the inbox lock is unavailable and parking fails.
 _km_inbox_escalate() {
-  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc
+  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc=0
+  local KEEPER_LOCK_UNAVAILABLE=0
   if ! _km_destination_resolves_under_vault "$canonical" "$inbox"; then
     _km_inbox_refuse "$inbox"
     return 3
   fi
-  if grep -qE "$pattern" "$inbox" 2>/dev/null; then
-    return 0
-  fi
-  KEEPER_LOCK_UNAVAILABLE=0
-  # Called bare, not behind `!` or in an `if`: both forms report a negated status, so the
-  # one code below actually branches on — the callback's own 0/1/2/3 — would be replaced by
-  # the inverse. $? immediately after the call is the only unambiguous read.
   keeper_with_lock "$canonical" _km_append_task_under_lock \
-    "$canonical" "$inbox" "$pattern" "$item"
-  rc=$?
-  if [ "$rc" -eq 0 ]; then
-    return 0
-  fi
-  # 3: the leaf or a parent escaped after the pre-lock guard; parking the task would only
-  # replay it into the same refused destination on a later tick.
-  if [ "$rc" -eq 3 ]; then
-    _km_inbox_refuse "$inbox"
-    return 3
-  fi
-  # A failed acquire and a failed append both arrive as 1, so the flag is what separates
-  # them: only the append failure has its own stderr and belongs to the I/O path.
-  if [ "${KEEPER_LOCK_UNAVAILABLE:-0}" != 1 ]; then
-    return 1
-  fi
-  # The lock was never taken: park the task instead of appending without it, so the caller
-  # sees a deferral (2) rather than an I/O fault (1).
-  printf 'vaultkeeper: inbox lock unavailable; deferring escalation to %s\n' "$inbox" >&2
+    "$canonical" "$inbox" "$pattern" "$item" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) _km_inbox_refuse "$inbox"; return 3 ;;
+  esac
+  [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ] || return 1
   if ! _km_inbox_pending_add "$canonical" "$item"; then
-    return 1
+    printf 'vaultkeeper: inbox lock unavailable; could not park escalation to %s\n' "$inbox" >&2
+    return 4
   fi
+  printf 'vaultkeeper: inbox lock unavailable; deferring escalation to %s\n' "$inbox" >&2
   return 2
 }
 
-# The queue sits beside monitor.state in the cache dir: a deferred task must outlive the
-# tick that produced it, and must not itself be a note Syncthing replicates. Tasks are
-# stored verbatim — the replay has no transition to re-derive from — so dedup on replay is
-# exact-text against the inbox rather than the transition's pattern.
-# Keyed by keeper_cache_dir of the *canonical* vault on both sides — the tick and the
-# escalation path are the only two callers, and both hash the resolved path. That is the
-# whole point of canonicalising here: the key is a sha of a string, so two spellings of one
-# directory (/var/folders/... and /private/var/folders/..., or a doubled slash from
-# `mktemp -d`) are two different keys, and a queue split across two cache dirs would park
-# tasks nothing ever replays.
+# Hash the canonical vault on both paths so alternate spellings share a queue.
 _km_pending_file() { printf '%s/pending-escalations.txt' "$1"; }
 
-_km_inbox_pending_add() {
-  local vault="$1" item="$2" file
-  file="$(_km_pending_file "$(keeper_cache_dir "$vault")")" || return 1
-  mkdir -p "$(dirname "$file")" 2>/dev/null || return 1
-  if grep -qFx -- "$item" "$file" 2>/dev/null; then
-    return 0
-  fi
-  printf '%s\n' "$item" >>"$file" || return 1
-  return 0
-}
-
-# Replay parked tasks: append every queued task that is not already in the inbox, under
-# the lock, then rewrite the queue with whatever is still undelivered. A task whose text
-# is already present counts as delivered — a later writer landed it, or the user typed it
-# — so a replay never duplicates.
-#
-# $1 is the canonical vault, $2 the queue file the caller read: the caller's key, not one
-# re-derived here, because the caller already hashed its $vault argument and re-hashing the
-# canonical vault can land on a different cache dir (/var/folders vs /private/var/folders).
-#
-# Returns 3 when the destination is refused (the queue is left intact so the task returns
-# with the vault), and 1 when a task could not be delivered or the queue could not be
-# rewritten — either way the caller must not report a task it failed to persist.
-_km_inbox_pending_replay() {
-  # Both arguments are mandatory: a caller that reads the queue from a different key than the
-  # one passed here would rewrite the wrong file, so a missing argument is a programming error
-  # the guard refuses rather than a condition to recover from. The :- defaults keep the guard
-  # reachable under set -u, which is how the monitor is always run.
-  local canonical="${1:-}" file="${2:-}" item rc keep="" undelivered=0 read_failed=0
-  [ -n "$canonical" ] && [ -n "$file" ] || return 1
-  # Distinguish "no tasks" from "cannot look". A nonexistent or empty queue is the drained state
-  # and clears the file; a path that exists but is not a regular file — a directory, or a symlink
-  # that could not be resolved — cannot be read at all, and reporting that as "nothing was parked"
-  # would drop whatever the caller expected to replay without a word.
-  if [ -e "$file" ] && [ ! -f "$file" ]; then
+_km_pending_file_readable() {
+  local file="$1"
+  if [ -L "$file" ] || { [ -e "$file" ] && { [ ! -f "$file" ] || [ ! -r "$file" ]; }; }; then
     printf 'vaultkeeper: pending-escalation queue is not a readable file: %s\n' "$file" >&2
     return 1
   fi
-  [ -s "$file" ] || { rm -f "$file" 2>/dev/null || true; return 0; }
-  if ! _km_destination_resolves_under_vault "$canonical" "$canonical/CEO/inbox.md"; then
-    _km_inbox_refuse "$canonical/CEO/inbox.md"
-    return 3
+}
+
+_km_inbox_pending_add() {
+  local canonical="$1" item="$2" dir file
+  dir="$(keeper_cache_dir "$canonical")" && [ -n "${dir##*/}" ] || return 1
+  file="$(_km_pending_file "$dir")" || return 1
+  mkdir -p "$dir" || return 1
+  keeper_with_lock "$file" _km_pending_add_locked "$file" "$item"
+}
+
+_km_pending_add_locked() {
+  local file="$1" item="$2" contents="" tmp
+  _km_pending_file_readable "$file" || return 1
+  if [ -f "$file" ]; then
+    contents="$(cat "$file" && printf '.')" || return 1
+    [[ "$contents" == *. ]] || return 1
+    contents="${contents%.}"
+    contents="${contents%$'\n'}"
+    grep -qFx -- "$item" <<<"$contents" && return 0
   fi
-  while IFS= read -r item; do
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  if ! printf '%s%s\n' "${contents:+$contents$'\n'}" "$item" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  keeper_swap_or_clean "$tmp" "$file"
+}
+
+# Acquire the vault lock before the queue lock. Enqueue only takes the queue lock
+# after the attempt to acquire the vault lock has returned.
+_km_inbox_pending_replay() {
+  local canonical="$1" file="$2" rc=0
+  local KEEPER_LOCK_UNAVAILABLE=0
+  _km_pending_file_readable "$file" || return 1
+  [ -f "$file" ] || return 0
+  keeper_with_lock "$canonical" _km_pending_replay_under_vault_lock "$canonical" "$file" || rc=$?
+  if [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ]; then
+    return 2
+  fi
+  [ "$rc" -ne 3 ] || _km_inbox_refuse "$canonical/CEO/inbox.md"
+  return "$rc"
+}
+
+_km_pending_replay_under_vault_lock() {
+  local file="$2" rc=0 KEEPER_LOCK_UNAVAILABLE=0
+  keeper_with_lock "$file" _km_pending_replay_locked "$@" || rc=$?
+  if [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ]; then
+    return 2
+  fi
+  return "$rc"
+}
+
+_km_pending_replay_locked() {
+  local canonical="$1" file="$2" contents item rc
+  _km_pending_file_readable "$file" || return 1
+  [ -f "$file" ] || return 0
+  # Bash 3.2 may report success for an empty substitution after failing to open a pipe.
+  contents="$(cat "$file" && printf '.')" || return 1
+  [[ "$contents" == *. ]] || return 1
+  contents="${contents%.}"
+  # Retain the entire queue on error. A retry recognizes prior deliveries by
+  # exact text while holding the vault lock.
+  while [ -n "$contents" ]; do
+    item="${contents%%$'\n'*}"
+    if [ "$item" = "$contents" ]; then
+      contents=""
+    else
+      contents="${contents#*$'\n'}"
+    fi
     [ -n "$item" ] || continue
-    if grep -qFx -- "$item" "$canonical/CEO/inbox.md" 2>/dev/null; then
+    if _km_append_task_under_lock "$canonical" "$canonical/CEO/inbox.md" "" "$item"; then
       continue
+    else
+      rc=$?
     fi
-    KEEPER_LOCK_UNAVAILABLE=0
-    # As in _km_inbox_escalate: called bare so $? is the callback's own status — the one that
-    # separates "delivered" from "parked again" — and not a negation of it.
-    keeper_with_lock "$canonical" _km_append_task_under_lock \
-      "$canonical" "$canonical/CEO/inbox.md" '^$' "$item"
-    rc=$?
-    if [ "$rc" -eq 0 ]; then
-      continue
-    fi
-    if [ "$rc" -eq 3 ]; then
-      _km_inbox_refuse "$canonical/CEO/inbox.md"
-      return 3
-    fi
-    # The lock was unavailable again, or the append failed: keep the task queued and report
-    # the rewrite as failed, so the caller does not treat a still-parked task as delivered.
-    if [ "${KEEPER_LOCK_UNAVAILABLE:-0}" != 1 ]; then
-      printf 'vaultkeeper: queued escalation still undelivered: %s\n' "$item" >&2
-    fi
-    undelivered=1
-    keep="${keep}${item}"$'\n'
-  done <"$file" || read_failed=1
-  # The read failed before a single line arrived: nothing was delivered, nothing was proven
-  # undelivered either, so the queue is left exactly as it is and reported as a failure. Clearing
-  # it here would destroy the tasks this pass never managed to look at.
-  if [ "$read_failed" = 1 ]; then
+    [ "$rc" -ne 3 ] || return 3
     return 1
-  fi
-  # Rewrite the queue with whatever is still undelivered. Every remaining task was kept
-  # above, so `keep` is always non-empty here; the branch exists so a future caller cannot
-  # silently empty the queue by delivering nothing.
-  if [ -n "$keep" ]; then
-    printf '%s' "$keep" >"$file" || return 1
-  else
-    rm -f "$file" 2>/dev/null || true
-  fi
-  if [ "$undelivered" = 1 ]; then
-    return 1
-  fi
-  return 0
+  done
+  rm -f "$file"
 }
 
 _km_read_state_val() {
@@ -216,56 +176,41 @@ _km_iso8601() {
 # and is unaffected.
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
-  local cache_dir state_file now now_iso rc=0 pending_file canonical="" refused_writes=0 pending=0 erc
+  local cache_dir state_file now now_iso rc=0 pending_file canonical="" refused_writes=0 pending=0 park_failed=0 erc
   cache_dir="$(keeper_cache_dir "$vault")" || {
     printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return 0; }
   canonical="$(cd "$vault" 2>/dev/null && pwd -P)" || canonical=""
   mkdir -p "$cache_dir" || {
     printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return 0; }
   state_file="$cache_dir/monitor.state"
-  # The queue is keyed off the *canonical* vault, not off $vault: monitor.state keeps its
-  # long-standing $vault key, but the queue has two writers — this tick and the escalation
-  # path, which is only ever handed $canonical — and a queue keyed two different ways is two
-  # queues. Spellings of one directory differ enough to hash apart: `cd`+`pwd -P` resolves
-  # /var/folders to /private/var/folders, and mktemp -d leaves a doubled slash in TMPDIR
-  # (/tmp//x). Keying both sides the same way is the only invariant that survives that.
+  # Preserve the existing monitor.state key while replay and enqueue share the canonical key.
   if [ -n "$canonical" ]; then
-    pending_file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")" || pending_file=""
+    local pending_dir
+    if ! pending_dir="$(keeper_cache_dir "$canonical")" || [ -z "${pending_dir##*/}" ]; then
+      printf 'vaultkeeper: could not locate pending escalation queue\n' >&2
+      return 1
+    fi
+    pending_file="$(_km_pending_file "$pending_dir")" || return 1
   else
-    # Nothing to escalate to without a resolvable vault, so there is no queue to read.
     pending_file=""
   fi
   now="$(now_epoch)"
   now_iso="$(_km_iso8601)"
 
-  # 0. Deliver escalations an earlier tick could not lock its way to (#238). This runs
-  # before any transition is read, so a task parked by the tick that produced it is
-  # delivered even when that tick saved no state, and before this tick can record a
-  # transition of its own.
-  #
-  # The transition that produced a parked task is *not* acknowledged here: step 6 withholds
-  # the state write whenever anything is still parked, so the next tick still sees the
-  # clear -> firing transition and can escalate again if the queue cannot be drained.
+  # Replay before checking metrics so a cleared trigger still delivers its queued task.
   if [ -n "$pending_file" ]; then
-    local prc=0
-    # Second argument is the queue file the tick will read back below, so the replay rewrites
-    # the same path instead of deriving a second key from the canonical vault. Called even
-    # when the queue is absent or empty: that is the case where the replay drops the file,
-    # and a stale queue would otherwise survive every tick that could have cleaned it.
-    _km_inbox_pending_replay "$canonical" "$pending_file" || prc=$?
-    # 3 is a refusal: the queued task stays parked and this tick reports it instead of
-    # recording a transition whose inbox task was never delivered.
-    if [ "$prc" -eq 3 ]; then
-      rc=1
-      refused_writes=1
-    elif [ "$prc" -ne 0 ]; then
-      printf 'vaultkeeper: pending escalation queue not rewritten: %s\n' "$pending_file" >&2
-      rc=1
-      pending=1
-    elif [ -s "$pending_file" ]; then
-      # The lock was unavailable again: the tasks stay parked and the queue still holds them.
-      pending=1
-    fi
+    _km_inbox_pending_replay "$canonical" "$pending_file" || {
+      erc=$?
+      case "$erc" in
+        2) pending=1 ;;
+        3) rc=1; refused_writes=1 ;;
+        *)
+          printf 'vaultkeeper: pending escalation queue not drained: %s\n' "$pending_file" >&2
+          rc=1
+          pending=1
+          ;;
+      esac
+    }
   fi
 
   # 1. Count current metrics
@@ -388,7 +333,15 @@ EOF
       if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
           "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -eq 3 ] && refused_writes=1; [ "$erc" -eq 2 ] && pending=1; }
+          || {
+            erc=$?
+            case "$erc" in
+              2) pending=1 ;;
+              3) rc=1; refused_writes=1 ;;
+              4) rc=1; park_failed=1 ;;
+              *) rc=1 ;;
+            esac
+          }
       fi
     fi
 
@@ -428,29 +381,31 @@ EOF
       if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
           "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -eq 3 ] && refused_writes=1; [ "$erc" -eq 2 ] && pending=1; }
+          || {
+            erc=$?
+            case "$erc" in
+              2) pending=1 ;;
+              3) rc=1; refused_writes=1 ;;
+              4) rc=1; park_failed=1 ;;
+              *) rc=1 ;;
+            esac
+          }
       fi
     fi
   fi
 
-  # 6. Save state in cache. A refused alert destination is not persisted: the
-  # transition it belongs to must still be refirable on the next tick, or a
-  # repaired symlink would lose the escalation for that incident forever (#237).
-  #
-  # The status is decided here rather than by a caller's `|| { rc=1; ... }`: a tick that
-  # parked an escalation has not failed, it deferred — the alerts were written, the task is
-  # queued, and a non-zero status would make a scheduled tick look like a crash. rc stays 1
-  # only when something actually failed.
+  # Keep the transition eligible for retry while delivery is outstanding.
   if [ "$refused_writes" = 1 ]; then
     printf 'vaultkeeper: monitor state not saved: alert destinations refused\n' >&2
     return "$rc"
   fi
-  # A parked escalation means its transition is not acknowledged: the inbox task the
-  # transition earned has not landed, so the next tick must still derive it (#238). The
-  # queue holds the task either way, so nothing is lost by re-deriving it.
+  if [ "$park_failed" = 1 ]; then
+    printf 'vaultkeeper: monitor state not saved: escalation could not be queued\n' >&2
+    return 1
+  fi
   if [ "$pending" = 1 ]; then
     printf 'vaultkeeper: monitor state not saved: escalations deferred to the pending queue\n' >&2
-    return 0
+    return "$rc"
   fi
   local s_tmp
   s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)" || {

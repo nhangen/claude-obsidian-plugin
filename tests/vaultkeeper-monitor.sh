@@ -156,6 +156,18 @@ keeper_monitor_tick "$V6C" "" "test-host" || fail "delivery tick failed"
 [ "$(grep -c -- '^- \[ \] Resolve' "$V6C/CEO/inbox.md")" -eq 1 ] \
   || fail "escalation was lost to a staged older inbox; inbox: $(cat "$V6C/CEO/inbox.md")"
 
+# A parked incident survives a blank inbox line and a cleared trigger.
+V6D="$TMP/vault6d"; mkdir -p "$V6D/.vaultkeeper-quarantine" "$V6D/CEO/alerts"
+touch "$V6D/.vaultkeeper-quarantine/conflict.md"
+printf '# Inbox\n\n' > "$V6D/CEO/inbox.md"
+C6D="$(cd "$V6D" && pwd -P)"
+HELD="$(keeper_lock_acquire "$C6D")" || fail "could not hold the keeper lock"
+KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$V6D" "" "test-host" 2>/dev/null || fail "parking failed"
+keeper_lock_release "$HELD"
+rm "$V6D/.vaultkeeper-quarantine/conflict.md"
+keeper_monitor_tick "$V6D" "" "test-host" || fail "delivery tick failed after the trigger cleared"
+grep -qF 'Resolve 1 quarantined' "$V6D/CEO/inbox.md" || fail "blank line acknowledged an undelivered task"
+
 # 10. A symlinked CEO/inbox.md leaf must be refused, not followed (#237)
 V7="$TMP/vault7"; mkdir -p "$V7/.vaultkeeper-quarantine" "$V7/CEO/alerts"
 SENTINEL7="$TMP/sentinel7"; : > "$SENTINEL7"
@@ -248,7 +260,13 @@ PENDING16="$(_km_pending_file "$(keeper_cache_dir "$C16")")"
 # stub — and the copy then reads as a real acquire that always fails, which is a far more
 # confusing failure than a missing capture.
 eval "$(declare -f keeper_with_lock | sed '1s/^keeper_with_lock/keeper_lock_real/')"
-keeper_with_lock() { KEEPER_LOCK_UNAVAILABLE=1; return 1; }
+keeper_with_lock() {
+  if [ "$1" = "$C16" ]; then
+    KEEPER_LOCK_UNAVAILABLE=1
+    return 1
+  fi
+  keeper_lock_real "$@"
+}
 RC15=0; ERR15="$(_km_inbox_escalate "$C16" '^- ' '- [ ] x' 2>&1 >/dev/null)" || RC15=$?
 [ "$RC15" -eq 2 ] || fail "parked escalation returned $RC15, want 2"
 [ ! -s "$C16/CEO/inbox.md" ] || fail "parked escalation appended without the lock"
@@ -340,5 +358,185 @@ if [ ! -w "$V15/CEO/inbox.md" ]; then
   [ -f "$(keeper_cache_dir "$V15")/monitor.state" ] || fail "state not saved after an append failure"
   chmod 644 "$V15/CEO/inbox.md"
 fi
+
+# A final record without a line terminator still has to reach the inbox.
+(
+  vault="$TMP/unterminated"; mkdir -p "$vault/CEO/alerts"
+  : > "$vault/CEO/inbox.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  mkdir -p "$(dirname "$file")"
+  printf '%s' '- [ ] unterminated' > "$file"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "unterminated queue tick failed"
+  grep -qxF -- '- [ ] unterminated' "$vault/CEO/inbox.md" || fail "unterminated task was dropped"
+  [ ! -e "$file" ] || fail "delivered unterminated task stayed queued"
+)
+
+# A malformed queue may be diagnosed even when there is no new transition.
+(
+  vault="$TMP/invalid-queue"; mkdir -p "$vault/CEO/alerts"
+  canonical="$(cd "$vault" && pwd -P)"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  mkdir -p "$file"
+  err="$(keeper_monitor_tick "$vault" "" "test-host" 2>&1)" && fail "directory queue reported success"
+  grep -qF 'pending-escalation queue is not a readable file' <<<"$err" || fail "directory queue failed silently"
+  [ -d "$file" ] || fail "directory queue was removed"
+)
+
+# A parking error with no prior queue must leave a firing transition eligible for retry.
+(
+  vault="$TMP/failed-parking"; mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  : > "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  HELD="$(keeper_lock_acquire "$canonical")" || fail "could not hold the keeper lock"
+  (
+    _km_inbox_pending_add() { return 1; }
+    rc=0
+    KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$vault" "" "test-host" 2>/dev/null || rc=$?
+    [ "$rc" -ne 0 ] || fail "failed parking reported success"
+  )
+  keeper_lock_release "$HELD"
+  grep -qx 'quarantine_status=clear' "$(keeper_cache_dir "$vault")/monitor.state" || fail "failed parking acknowledged its transition"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "parking retry failed"
+  grep -qF 'Resolve 1 quarantined' "$vault/CEO/inbox.md" || fail "failed parking lost the task on retry"
+)
+
+# A safely queued escalation cannot mask a separate alert publication failure.
+(
+  vault="$TMP/mixed-status"; mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  : > "$vault/CEO/inbox.md"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  ln -s "$TMP/mixed-alert-target" "$vault/CEO/alerts/vaultkeeper-quarantine.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  HELD="$(keeper_lock_acquire "$canonical")" || fail "could not hold the keeper lock"
+  rc=0
+  err="$(KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$vault" "" "test-host" 2>&1)" || rc=$?
+  keeper_lock_release "$HELD"
+  [ "$rc" -ne 0 ] || fail "durable deferral masked an alert publication failure"
+  grep -qF 'target is a symlink' <<<"$err" || fail "mixed fixture never failed alert publication"
+  grep -qF 'deferring escalation' <<<"$err" || fail "mixed fixture never deferred the escalation"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  grep -qF 'Resolve 1 quarantined' "$file" || fail "mixed fixture lost its parked task"
+)
+
+# A failed enqueue publish leaves the prior queue readable for retry.
+(
+  vault="$TMP/queue-publish"; mkdir -p "$vault/CEO/alerts"
+  : > "$vault/CEO/inbox.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  _km_inbox_pending_add "$canonical" '- [ ] already parked'
+  (
+    mv() {
+      [ "${!#}" != "$file" ] || return 1
+      command mv "$@"
+    }
+    _km_inbox_pending_add "$canonical" '- [ ] failed publish' 2>/dev/null \
+      && fail "failed queue publish reported success"
+    :
+  )
+  [ "$(cat "$file")" = '- [ ] already parked' ] || fail "failed publish replaced the existing queue"
+  [ -z "$(find "$(dirname "$file")" -name 'pending-escalations.txt.??????' -print)" ] \
+    || fail "failed queue publish leaked its staged file"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "queue could not replay after failed publish"
+  grep -qxF -- '- [ ] already parked' "$vault/CEO/inbox.md" || fail "failed publish lost the already parked task"
+)
+
+# Pause deletion after replay has delivered an initial task. A concurrent enqueue must
+# wait for the same queue lock before publishing its independent task.
+(
+  vault="$TMP/queue-race"; mkdir -p "$vault/CEO/alerts"
+  : > "$vault/CEO/inbox.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  _km_inbox_pending_add "$canonical" '- [ ] first task'
+  (
+    rm() {
+      if [ "${!#}" = "$file" ]; then
+        : > "$vault/replaying"
+        while [ ! -e "$vault/continue" ]; do command sleep 0.01; done
+      fi
+      command rm "$@"
+    }
+    _km_inbox_pending_replay "$canonical" "$file"
+  ) &
+  replay_pid=$!
+  for _i in $(seq 1 500); do [ -e "$vault/replaying" ] && break; sleep 0.01; done
+  if [ ! -e "$vault/replaying" ]; then
+    : > "$vault/continue"
+    wait "$replay_pid" || :
+    fail "replay did not reach cleanup"
+  fi
+  (
+    sleep() { : > "$vault/waiting"; command sleep "$@"; }
+    _km_inbox_pending_add "$canonical" '- [ ] concurrent task'
+    : > "$vault/enqueued"
+  ) &
+  enqueue_pid=$!
+  for _i in $(seq 1 500); do
+    if [ -e "$vault/waiting" ] || [ -e "$vault/enqueued" ]; then break; fi
+    sleep 0.01
+  done
+  : > "$vault/continue"
+  wait "$replay_pid" || fail "paused replay failed"
+  wait "$enqueue_pid" || fail "concurrent enqueue failed"
+  grep -qxF -- '- [ ] concurrent task' "$file" || fail "replay erased the concurrent task"
+  [ -e "$vault/waiting" ] || fail "concurrent enqueue never waited for replay"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "concurrent task retry failed"
+  grep -qxF -- '- [ ] concurrent task' "$vault/CEO/inbox.md" || fail "concurrent task never reached the inbox"
+)
+
+# Bash 3.2 can fail while reading the file or feeding its contents to a loop.
+if [ "${BASH_VERSINFO[0]}" -eq 3 ]; then
+  for limit in 4 5; do (
+    vault="$TMP/queue-fd-$limit"; mkdir -p "$vault/CEO/alerts"
+    : > "$vault/CEO/inbox.md"
+    canonical="$(cd "$vault" && pwd -P)"
+    file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+    _km_inbox_pending_add "$canonical" '- [ ] first parked task'
+    _km_inbox_pending_add "$canonical" '- [ ] second parked task'
+    cp "$file" "$vault/before"
+    # Isolate the queue reader from descriptor use in the inbox append callback.
+    "$BASH" -c '
+      . "$1"
+      delivered=()
+      _km_append_task_under_lock() { delivered+=("$4"); }
+      ulimit -n "$4" || exit 2
+      if _km_pending_replay_locked "$2" "$3"; then
+        [ "${#delivered[@]}" -eq 2 ] && [ "${delivered[0]}" = "$5" ] \
+          && [ "${delivered[1]}" = "$6" ] && [ ! -e "$3" ]
+      else
+        cmp -s "$3" "$7"
+      fi
+    ' _ "$ROOT_DIR/scripts/lib/keeper-monitor.sh" "$canonical" "$file" "$limit" \
+      '- [ ] first parked task' '- [ ] second parked task' "$vault/before" \
+      2>"$vault/err" || fail "descriptor limit $limit acknowledged undelivered tasks"
+    if [ "$limit" -eq 5 ]; then
+      [ ! -s "$vault/err" ] || fail "replay reported a descriptor error after reading the queue"
+    fi
+  ); done
+fi
+
+# Contention on either replay lock is a retryable deferral of the already durable queue.
+for lock_kind in vault queue; do (
+  vault="$TMP/replay-lock-$lock_kind"; mkdir -p "$vault/CEO/alerts"
+  : > "$vault/CEO/inbox.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  file="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  _km_inbox_pending_add "$canonical" '- [ ] parked while lock is busy'
+  lock_key="$canonical"
+  [ "$lock_kind" != queue ] || lock_key="$file"
+  HELD="$(keeper_lock_acquire "$lock_key")" || fail "could not hold the $lock_kind lock"
+  rc=0
+  KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$vault" "" "test-host" 2>/dev/null || rc=$?
+  keeper_lock_release "$HELD"
+  [ "$rc" -eq 0 ] || fail "busy $lock_kind lock failed a tick with durable deferral"
+  grep -qxF -- '- [ ] parked while lock is busy' "$file" || fail "busy $lock_kind lock discarded the queue"
+  [ ! -s "$vault/CEO/inbox.md" ] || fail "busy $lock_kind lock allowed delivery"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "replay failed after releasing the $lock_kind lock"
+  grep -qxF -- '- [ ] parked while lock is busy' "$vault/CEO/inbox.md" || fail "task lost while $lock_kind lock was busy"
+); done
 
 echo "PASS: vaultkeeper-monitor"
