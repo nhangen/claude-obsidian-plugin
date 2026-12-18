@@ -299,8 +299,6 @@ test("stdio server executes obsidian_keeper_save tool call", async (t) => {
   assert.equal(localWithoutKey.result.structuredContent.idempotency_key, "");
 });
 
-// date/tags reach the note as frontmatter, and the two characters that would
-// corrupt the rendered YAML list are refused before the vault is touched.
 test("stdio server passes obsidian_keeper_save date and tags to the keeper", async (t) => {
   const { root, vaultPath, configPath } = await createFixtureVault();
   const server = startStdioServer(configPath, { XDG_CONFIG_HOME: join(root, "xdg"), XDG_STATE_HOME: join(root, "state") });
@@ -337,34 +335,55 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
   assert.match(note, /^---\n(?:.*\n)*?tags: \[alpha, beta-two\]\n(?:.*\n)*?---/);
   assert.match(note, /^---\n(?:.*\n)*?date: 2026-03-15\n(?:.*\n)*?---/);
 
-  for (const [label, tag] of [["comma", "a,b"], ["open bracket", "a["], ["close bracket", "a]"]]) {
-    const rejected = await server.request({
-      jsonrpc: "2.0",
-      id: 10,
-      method: "tools/call",
-      params: {
-        name: "obsidian_keeper_save",
-        arguments: { title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox", tags: [tag], idempotency_key: `save-bad-${label}`, request_id: `request-bad-${label}` },
-      },
-    }, 10);
-    assert.equal(rejected.result.isError, true, `${label} in a tag must be rejected`);
-    await assert.rejects(access(join(vaultPath, `Bad ${label}.md`)), `${label} in a tag still reached the vault`);
-    // Same check over the folder the server derives the target from.
-    const inbox = await readdir(join(vaultPath, "Inbox"));
-    assert.ok(!inbox.some((name) => name.toLowerCase().startsWith(`bad ${label}`)), `${label} in a tag still reached the vault: ${inbox.join(", ")}`);
+  const invalidTags = [
+    ["comma", "a,b"],
+    ["open-bracket", "a["],
+    ["close-bracket", "a]"],
+  ];
+  const inbox = join(vaultPath, "Inbox");
+  for (const [index, [label, tag]] of invalidTags.entries()) {
+    await t.test(`rejects a tag containing ${label}`, async () => {
+      const inboxBefore = (await readdir(inbox)).sort();
+      const id = index + 10;
+      const requestId = `request-bad-${label}`;
+      const idempotencyKey = `save-bad-${label}`;
+      const rejected = await server.request({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: {
+          name: "obsidian_keeper_save",
+          arguments: {
+            title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox",
+            tags: [tag], idempotency_key: idempotencyKey, request_id: requestId,
+          },
+        },
+      }, id);
+      assert.equal(rejected.result.isError, true);
+      const outcome = rejected.result.structuredContent;
+      assert.equal(outcome.request_id, requestId);
+      assert.equal(outcome.idempotency_key, idempotencyKey);
+      assert.equal(outcome.status, "failed");
+      assert.equal(outcome.error_code, "INVALID_INPUT");
+      assert.match(JSON.parse(rejected.result.content[0].text).detail, /^tags: Invalid string/);
+      assert.deepEqual((await readdir(inbox)).sort(), inboxBefore);
+    });
   }
 
   const badDate = await server.request({
     jsonrpc: "2.0",
-    id: 11,
+    id: 3,
     method: "tools/call",
     params: {
       name: "obsidian_keeper_save",
       arguments: { title: "Bad Date", body: "Rejected", resolved: true, folder_hint: "Inbox", date: "2026-02-30", idempotency_key: "save-bad-date", request_id: "request-bad-date" },
     },
-  }, 11);
+  }, 3);
   assert.equal(badDate.result.isError, true);
-  await assert.rejects(access(join(vaultPath, "Bad Date.md")));
+  assert.equal(badDate.result.structuredContent.request_id, "request-bad-date");
+  assert.equal(badDate.result.structuredContent.error_code, "INVALID_INPUT");
+  assert.match(JSON.parse(badDate.result.content[0].text).detail, /^date: date must be a valid calendar date$/);
+  await assert.rejects(access(join(inbox, "Bad Date.md")), { code: "ENOENT" });
 });
 
 test("stdio keeper save enforces resolved target semantics and input limits", async (t) => {
