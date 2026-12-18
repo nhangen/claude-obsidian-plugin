@@ -102,11 +102,13 @@ PROCESSING_FILE=""
 HEAD_BEFORE=""
 SNAP_ROOT=""
 SNAP_INTENT=""
+SNAP_BRANCH=""
 if [ -f "$SNAP_FILE" ]; then
   while IFS= read -r line; do
     case "$line" in
       sha=*) HEAD_BEFORE="${line#sha=}" ;;
       root=*) SNAP_ROOT="${line#root=}" ;;
+      branch=*) SNAP_BRANCH="${line#branch=}" ;;
       intent=*) SNAP_INTENT="${line#intent=}" ;;
     esac
   done < "$SNAP_FILE"
@@ -236,7 +238,19 @@ PY
     say "not captured — gh not found on PATH for the gh pr merge path"
     exit 0
   fi
-  PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_SEL:+"$CC_GH_PR_SEL"} \
+  # `gh pr merge --delete-branch` checks out the base branch before this hook runs.
+  # A bare `gh pr view` therefore resolves the base branch, finds no PR, and leaves
+  # the merge uncaptured. The pre-hook recorded the original branch, which is a valid
+  # PR selector, so use it only when the merge command named none. An explicit
+  # selector always wins, including a branch name supplied by the user.
+  CC_GH_VIEW_SEL="$CC_GH_PR_SEL"
+  if [ -z "$CC_GH_VIEW_SEL" ]; then
+    case "$SNAP_BRANCH" in
+      ''|HEAD) ;;
+      *) CC_GH_VIEW_SEL="$SNAP_BRANCH" ;;
+    esac
+  fi
+  PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_VIEW_SEL:+"$CC_GH_VIEW_SEL"} \
     ${CC_GH_PR_REPO:+--repo "$CC_GH_PR_REPO"} \
     --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
   if [ -z "$PR_JSON" ] || ! printf '%s' "$PR_JSON" > "$GH_TMP"; then
