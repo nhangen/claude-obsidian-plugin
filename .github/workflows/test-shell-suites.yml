@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: nhangen/obsidian-mcp
-          ref: f511884950777179de8e5bc47a2a5dd2bca52b7c
+          ref: a0f3ce16c58663488861a88780ce243e0f52e5e9
           path: .test-deps/obsidian-mcp
           persist-credentials: false
 
