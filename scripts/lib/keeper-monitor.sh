@@ -104,6 +104,12 @@ _km_inbox_escalate() {
   printf '\n%s\n' "$item" >> "$inbox"
 }
 
+_km_discard_incomplete() {
+  local tmp="$1" target="$2"
+  printf 'vaultkeeper: monitor could not write %s\n' "$target" >&2
+  rm -f "$tmp" || :
+}
+
 _km_read_state_val() {
   local f="$1" k="$2"
   [ -f "$f" ] || return 1
@@ -121,15 +127,15 @@ _km_iso8601() {
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
   local cache_dir state_file now now_iso rc=0 erc
-  # alert_failed records that an alert could not be published (#251). Every site that sets
-  # it also sets rc=1, so the tick reports failure; the flag exists because rc alone does
-  # not say why, and because the state write below used to return a literal 0 and discard
-  # it. Keep rc the last name bound in the head above: a later `local` would rebind it.
-  local alert_failed=0
-  cache_dir="$(keeper_cache_dir "$vault")" || {
-    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return "$rc"; }
-  mkdir -p "$cache_dir" || {
-    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return "$rc"; }
+  # A failed vault hash leaves keeper_cache_dir returning the shared parent with a trailing slash.
+  if ! cache_dir="$(keeper_cache_dir "$vault")" || [ -z "${cache_dir##*/}" ]; then
+    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2
+    return 1
+  fi
+  if ! mkdir -p "$cache_dir"; then
+    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2
+    return 1
+  fi
   state_file="$cache_dir/monitor.state"
   now="$(now_epoch)"
   now_iso="$(_km_iso8601)"
@@ -221,21 +227,12 @@ keeper_monitor_tick() {
     # Quarantine alert
     if [ "$q_transition" -eq 1 ] || [ "$new_q_status" = "firing" ]; then
       local q_alert_file="$vault/CEO/alerts/vaultkeeper-quarantine.md"
-      local q_tmp
-      # An alert that cannot be staged is a failed publication, not a quiet skip. The
-      # previous `|| q_tmp=""` with no else branch dropped the alert, and because the
-      # escalation below is gated on the transition rather than on the file, the state
-      # write still consumed it — the incident went unpublished with nothing logged.
-      q_tmp="$(mktemp "$vault/CEO/alerts/.qalert-XXXXXX" 2>/dev/null)" || q_tmp=""
-      if [ -z "$q_tmp" ]; then
-        # rc, not a refusal: the alerts directory itself resolved and passed the guard,
-        # so this is a local staging failure and the state must still be written — a
-        # transition withheld here would be refired as a fresh incident every tick.
+      local q_tmp f filename
+      if ! q_tmp="$(mktemp "$vault/CEO/alerts/.qalert-XXXXXX" 2>/dev/null)"; then
         printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
-        alert_failed=1; rc=1
-      else
-        {
-          cat <<EOF
+        rc=1
+      elif (
+        cat <<EOF || exit 1
 ---
 status: ${new_q_status}
 since: ${prev_q_since:-$now_iso}
@@ -248,18 +245,22 @@ host: ${host}
 <!-- alert: [[CEO/alerts/vaultkeeper-quarantine]] -->
 
 EOF
-          if [ "$cur_q_count" -gt 0 ]; then
-            printf 'Quarantined sync conflict copies awaiting resolution (%s):\n' "$cur_q_count"
-            while IFS= read -r f; do
-              [ -n "$f" ] || continue
-              printf '  - `%s`\n' "$(basename "$f" | LC_ALL=C tr -d '`[:cntrl:]')"
-            done <<<"$q_files"
-            printf '\nRun `scripts/vaultkeeper-resolve-quarantine.sh` to review, diff, or discard.\n'
-          else
-            printf 'Quarantine is clear (no conflicting note copies).\n'
-          fi
-        } > "$q_tmp"
+        if [ "$cur_q_count" -gt 0 ]; then
+          printf 'Quarantined sync conflict copies awaiting resolution (%s):\n' "$cur_q_count" || exit 1
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            filename="$(LC_ALL=C tr -d '`[:cntrl:]' <<<"${f##*/}")" || exit 1
+            printf '  - `%s`\n' "$filename" || exit 1
+          done <<<"$q_files"
+          printf '\nRun `scripts/vaultkeeper-resolve-quarantine.sh` to review, diff, or discard.\n' || exit 1
+        else
+          printf 'Quarantine is clear (no conflicting note copies).\n' || exit 1
+        fi
+      ) > "$q_tmp"; then
         keeper_swap_or_clean "$q_tmp" "$q_alert_file" || rc=1
+      else
+        _km_discard_incomplete "$q_tmp" "$q_alert_file"
+        rc=1
       fi
 
       # Escalate to inbox.md strictly on clear -> firing transition. The destination is
@@ -284,14 +285,11 @@ EOF
     if [ "$scope" != "quarantine-only" ] && { [ "$gap_transition" -eq 1 ] || [ "$new_gap_status" = "firing" ]; }; then
       local gap_alert_file="$vault/CEO/alerts/vaultkeeper-gaps.md"
       local g_tmp
-      # Same as the quarantine alert above: an unstaged alert is reported (#251).
-      g_tmp="$(mktemp "$vault/CEO/alerts/.galert-XXXXXX" 2>/dev/null)" || g_tmp=""
-      if [ -z "$g_tmp" ]; then
+      if ! g_tmp="$(mktemp "$vault/CEO/alerts/.galert-XXXXXX" 2>/dev/null)"; then
         printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
-        alert_failed=1; rc=1
-      else
-        {
-          cat <<EOF
+        rc=1
+      elif (
+        cat <<EOF || exit 1
 ---
 status: ${new_gap_status}
 since: ${prev_gap_since:-$now_iso}
@@ -307,13 +305,16 @@ Current gaps: ${cur_gap_count} (growth delta: +${gap_delta})
 Unfiled notes: ${cur_unfiled_count}
 
 EOF
-          if [ "$new_gap_status" = "firing" ]; then
-            printf 'Frontmatter gap count grew significantly. Run `scripts/vaultkeeper-backfill-frontmatter.sh` to backfill missing tags.\n'
-          else
-            printf 'Frontmatter gaps are stable or trending down.\n'
-          fi
-        } > "$g_tmp"
+        if [ "$new_gap_status" = "firing" ]; then
+          printf 'Frontmatter gap count grew significantly. Run `scripts/vaultkeeper-backfill-frontmatter.sh` to backfill missing tags.\n' || exit 1
+        else
+          printf 'Frontmatter gaps are stable or trending down.\n' || exit 1
+        fi
+      ) > "$g_tmp"; then
         keeper_swap_or_clean "$g_tmp" "$gap_alert_file" || rc=1
+      else
+        _km_discard_incomplete "$g_tmp" "$gap_alert_file"
+        rc=1
       fi
 
       # Escalate to inbox.md strictly on clear -> firing transition, with the same
@@ -342,26 +343,25 @@ EOF
     return "$rc"
   fi
   local s_tmp
-  # An unstaged state write is a reported failure, never a quiet success (#251). The
-  # cache being unwritable means an alert that could not be staged has no record
-  # anywhere, so reporting the tick clean would call it done while the incident was
-  # published nowhere. `rc` is returned rather than a literal 0 so the alerts block's
-  # failure above — which sets rc=1 before this branch runs — survives to the caller.
   if ! s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)"; then
     printf 'vaultkeeper: monitor state not saved: cannot write %s\n' "$cache_dir" >&2
-    return "$rc"
+    return 1
   fi
-  {
-    printf 'quarantine_status=%s\n' "$new_q_status"
-    printf 'quarantine_count=%s\n' "$cur_q_count"
-    printf 'quarantine_since=%s\n' "${prev_q_since}"
+  if (
+    printf 'quarantine_status=%s\n' "$new_q_status" || exit 1
+    printf 'quarantine_count=%s\n' "$cur_q_count" || exit 1
+    printf 'quarantine_since=%s\n' "$prev_q_since" || exit 1
     if [ "$scope" != "quarantine-only" ] || [ "$have_gap_state" -eq 1 ]; then
-      printf 'gap_status=%s\n' "$new_gap_status"
-      printf 'gap_count=%s\n' "$cur_gap_count"
-      printf 'gap_since=%s\n' "${prev_gap_since}"
+      printf 'gap_status=%s\n' "$new_gap_status" || exit 1
+      printf 'gap_count=%s\n' "$cur_gap_count" || exit 1
+      printf 'gap_since=%s\n' "$prev_gap_since" || exit 1
     fi
-    printf 'last_tick=%s\n' "$now"
-  } > "$s_tmp"
-  keeper_swap_or_clean "$s_tmp" "$state_file" || rc=1
+    printf 'last_tick=%s\n' "$now" || exit 1
+  ) > "$s_tmp"; then
+    keeper_swap_or_clean "$s_tmp" "$state_file" || rc=1
+  else
+    _km_discard_incomplete "$s_tmp" "$state_file"
+    rc=1
+  fi
   return "$rc"
 }

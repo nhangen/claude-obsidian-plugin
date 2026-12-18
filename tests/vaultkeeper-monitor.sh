@@ -249,48 +249,43 @@ rm -f "$V17/CEO/inbox.md"; touch "$V17/CEO/inbox.md"
 keeper_monitor_tick "$V17" "" "test-host" || fail "repaired-inbox tick failed"
 grep -q "Resolve" "$V17/CEO/inbox.md" || fail "refused transition never refired after repair"
 
-# 18. An alert that cannot be staged is reported, not skipped (#251). `mktemp` inside
-# CEO/alerts is stubbed to fail, which is the shape a full or read-only alerts directory
-# takes in production; the previous `|| q_tmp=""` with no else branch dropped the alert
-# and the tick still reported success.
-V18="$TMP/vault18"; mkdir -p "$V18/.vaultkeeper-quarantine" "$V18/CEO/alerts" "$V18/CEO/inbox"
-echo c > "$V18/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
-V18C="$(cd "$V18" && pwd -P)"
-S18="$(keeper_cache_dir "$V18")"
-# The stub kills every mktemp, not just the ones inside CEO/alerts, so the alerts staging
-# and the state staging both fail in this arm.
-mktemp() { return 1; }
-ERR18="$(keeper_monitor_tick "$V18" "" "test-host" 2>&1 >/dev/null)" \
-  && fail "unstageable alert reported success"
-grep -qF "cannot stage a temp file" <<<"$ERR18" || fail "unstageable quarantine alert was silent; got: $ERR18"
-[ ! -f "$V18C/CEO/alerts/vaultkeeper-quarantine.md" ] || fail "alert file appeared despite the staging failure"
-# The state write stages through the same mktemp, so the cache is unwritable in this arm
-# too and the state cannot exist. What the arm pins down is the reporting: the tick fails
-# and names the cause, and the failure survives even though the state branch returns from
-# inside the alerts failure it is reporting.
-grep -qF "monitor state not saved" <<<"$ERR18" || fail "unwritable cache was not reported; got: $ERR18"
-[ ! -f "$S18/monitor.state" ] || fail "state appeared despite an unwritable cache"
-# The alerts failure above set rc=1 before the state branch ran, so the status the tick
-# returns is the one that branch has to carry out. It used to be dropped: a `return "$rc"`
-# written inside the `|| { ... }` group of the staging command reported success once the
-# alerts block had already failed, which is #251's silent-success shape in a third place.
-rc18=0
-keeper_monitor_tick "$V18" "" "test-host" >/dev/null 2>&1 || rc18=$?
-[ "$rc18" -ne 0 ] || fail "tick returned 0 while both the alert and the state failed to stage"
-# The gap alert stages the same way, so it reports the same way. The second tick runs
-# against the state this tick could not write, so the growth transition is still live.
-CAND18="$(printf 'GAP\t%s\ttags\n' 1 2 3 4 5 6)"
-ERR18B="$(keeper_monitor_tick "$V18" "$CAND18" "test-host" 2>&1 >/dev/null)" \
-  && fail "unstageable gap alert reported success"
-grep -qF "cannot stage a temp file" <<<"$ERR18B" || fail "unstageable gaps alert was silent; got: $ERR18B"
-[ ! -f "$V18C/CEO/alerts/vaultkeeper-gaps.md" ] || fail "gaps alert appeared despite the staging failure"
-# The stub must not leak into the arms below. Do NOT snapshot/restore here: once the
-# stub above is defined, `declare -f mktemp | sed ...` renames the *stub* to mktemp_real,
-# so the restoring eval puts `return 1` back under the real name and every later arm
-# silently runs with a dead mktemp. `unset -f` drops the function so name lookup falls
-# through to /usr/bin/mktemp again, which is the only form that restores it.
-unset -f mktemp
-command -v mktemp | grep -q . || fail "mktemp stub was not removed"
+# 18. Fail each mktemp independently so another failed write cannot hide a quiet skip.
+for kind in qalert galert state; do (
+  vault="$TMP/vault18-$kind"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  keeper_monitor_tick "$vault" "" "test-host"
+  candidates=""
+  case "$kind" in
+    qalert) touch "$vault/.vaultkeeper-quarantine/conflict.md" ;;
+    galert) candidates="$CAND_GAPS" ;;
+  esac
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  cp "$state" "$vault/before.state"
+  mktemp() {
+    case "$1" in
+      */."$kind"-XXXXXX) return 1 ;;
+    esac
+    command mktemp "$@"
+  }
+  err="$(keeper_monitor_tick "$vault" "$candidates" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind staging failure reported success"
+  [ -z "$(ls -A "$vault/CEO/alerts")" ] || fail "$kind staging failure left an alert or temp"
+  case "$kind" in
+    qalert)
+      grep -qF "cannot stage a temp file" <<<"$err" || fail "quarantine staging failure was silent"
+      grep -qx 'quarantine_status=firing' "$state" || fail "quarantine staging failure suppressed state"
+      ;;
+    galert)
+      grep -qF "cannot stage a temp file" <<<"$err" || fail "gaps staging failure was silent"
+      grep -qx 'gap_status=firing' "$state" || fail "gaps staging failure suppressed state"
+      grep -qx 'quarantine_status=clear' "$state" || fail "gap-only fixture triggered quarantine"
+      ;;
+    state)
+      grep -qF "monitor state not saved" <<<"$err" || fail "state staging failure was silent"
+      cmp -s "$state" "$vault/before.state" || fail "state staging failure replaced prior state"
+      ;;
+  esac
+); done
 
 # 19. An inbox that exists but is not a regular file is named and failed, not skipped.
 # The old `[ -f ... ]` gate was false for a directory, so the escalation vanished with no
@@ -350,5 +345,87 @@ OUT20="$(keeper_monitor_tick "$V20" "" "test-host" 2>&1)" \
   grep -qx 'quarantine_status=firing' "$state" || fail "failed quarantine append suppressed quarantine state"
   grep -qx 'gap_status=firing' "$state" || fail "failed quarantine append suppressed gaps state"
 )
+
+# 22. A producer that writes partial content and then fails cannot replace a complete file.
+for kind in quarantine-header quarantine-body gaps-header gaps-body state-early state-late; do (
+  vault="$TMP/vault22-$kind"
+  alerts="$vault/CEO/alerts"
+  mkdir -p "$alerts" "$vault/.vaultkeeper-quarantine"
+  keeper_monitor_tick "$vault" "" "test-host"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  candidates=""
+  case "$kind" in
+    quarantine-*)
+      touch "$vault/.vaultkeeper-quarantine/conflict.md"
+      target="$alerts/vaultkeeper-quarantine.md"
+      ;;
+    gaps-*)
+      candidates="$CAND_GAPS"
+      target="$alerts/vaultkeeper-gaps.md"
+      ;;
+    state-*) target="$state" ;;
+  esac
+  [ "$target" = "$state" ] || printf 'previous alert\n' > "$target"
+  cp "$target" "$vault/before"
+  cat() {
+    if [ "$#" -eq 0 ] && [[ "$kind" == *-header ]]; then
+      builtin printf 'partial header\n'
+      return 1
+    fi
+    command cat "$@"
+  }
+  printf() {
+    case "$kind:$1" in
+      'quarantine-body:Quarantined sync conflict copies'*|'gaps-body:Frontmatter gap count grew'*|'state-early:quarantine_count='*|'state-late:last_tick='*)
+        builtin printf 'partial output\n'
+        return 1
+        ;;
+    esac
+    builtin printf "$@"
+  }
+  err="$(keeper_monitor_tick "$vault" "$candidates" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind output failure reported success"
+  grep -qF "could not write $target" <<<"$err" || fail "$kind output failure was silent: $err"
+  cmp -s "$target" "$vault/before" || fail "$kind output failure replaced prior contents"
+  [ -z "$(find "$alerts" "$(dirname "$state")" -name '.*-??????' -print)" ] \
+    || fail "$kind output failure leaked staging files"
+  case "$kind" in
+    quarantine-*) grep -qx 'quarantine_status=firing' "$state" || fail "$kind failure suppressed quarantine state" ;;
+    gaps-*) grep -qx 'gap_status=firing' "$state" || fail "$kind failure suppressed gaps state" ;;
+  esac
+); done
+
+# 23. Cache setup failures must report a failed tick before any alert or state write.
+for kind in lookup vault-id mkdir; do (
+  export XDG_CACHE_HOME="$TMP/cache23-$kind"
+  vault="$TMP/vault23-$kind"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  cache="$(keeper_cache_dir "$vault")"
+  case "$kind" in
+    lookup)
+      keeper_cache_dir() { printf '%s\n' "$cache"; return 1; }
+      expected="no cache dir"
+      ;;
+    vault-id)
+      keeper_vault_id() { return 1; }
+      expected="no cache dir"
+      ;;
+    mkdir)
+      mkdir -p "$(dirname "$cache")"
+      touch "$cache"
+      expected="cannot create"
+      ;;
+  esac
+  err="$(keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind cache failure reported success"
+  grep -qF "$expected" <<<"$err" || fail "$kind cache failure was silent: $err"
+  [ -z "$(ls -A "$vault/CEO/alerts")" ] || fail "$kind cache failure created an alert"
+  if [ "$kind" = mkdir ]; then
+    [ -f "$cache" ] || fail "cache setup replaced the blocking file"
+  else
+    [ ! -e "$XDG_CACHE_HOME" ] || fail "$kind cache failure created a cache directory"
+  fi
+); done
 
 echo "PASS: vaultkeeper-monitor"
