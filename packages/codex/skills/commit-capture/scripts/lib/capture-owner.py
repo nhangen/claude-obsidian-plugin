@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import selectors
 import shlex
 import signal
@@ -1700,6 +1701,51 @@ def validate_codex_record(value, home):
     return value
 
 
+def codex_pin():
+    """Read the Codex package's sibling setup pin when running the packaged copy."""
+    here = Path(__file__).resolve().parent
+    if here.parts[-4:] != ("skills", "commit-capture", "scripts", "lib"):
+        return None
+    reader = here.parents[2] / "setup/scripts/bootstrap-runtime.py"
+    reader_error = "packaged release pin reader unavailable; Codex capture drift unreported"
+    try:
+        if reader.resolve(strict=True) != reader or not reader.is_file():
+            raise OwnershipError(reader_error)
+        read_pin = runpy.run_path(str(reader))["read_pin"]
+    except OwnershipError:
+        raise
+    except Exception as error:
+        raise OwnershipError(reader_error) from error
+    try:
+        return read_pin()
+    except Exception as error:
+        raise OwnershipError(
+            "packaged release pin unreadable or invalid; Codex capture drift unreported"
+        ) from error
+
+
+def codex_drift(record, pin):
+    """Report a binding still running a release older or newer than the pin.
+
+    Activation intentionally keeps the client release it was activated with,
+    and codex_profile refuses to rebind an existing profile to another bundle,
+    so a pin bump leaves a working but older capture that nothing reports.
+    """
+    pinned = pin.get("releaseId") if isinstance(pin, dict) else None
+    if not isinstance(record, dict) or not isinstance(pinned, str):
+        return None
+    release_id = record.get("releaseId")
+    if not isinstance(release_id, str) or release_id == pinned:
+        return None
+    return dict(
+        release_id=release_id,
+        pinned_release_id=pinned,
+        pinned_tag=pin.get("tag"),
+        upgrade="re-run codex-activate against the pinned release directory with "
+        "--create-profile; an existing attached profile cannot be rebound",
+    )
+
+
 def codex_inventory():
     base = root() / "capture-ownership"
     for path in (root(), base, base / "codex"):
@@ -2933,6 +2979,15 @@ def codex_main():
                 ownership=record,
                 global_ownership=ownership(read_only=True),
             )
+            if record is not None:
+                try:
+                    pin = codex_pin()
+                except OwnershipError as error:
+                    result["release_drift_error"] = str(error)
+                else:
+                    drift = codex_drift(record, pin)
+                    if drift is not None:
+                        result["release_drift"] = drift
         else:
             result = codex_transition(args, home)
     except (

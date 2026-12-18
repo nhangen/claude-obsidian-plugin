@@ -28,13 +28,15 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
 class GuidanceCompatibilityTest(unittest.TestCase):
+    owner_path = ROOT / "scripts/lib/capture-owner.py"
+    packaged = False
     prefixes = (
         "Prepare the pending capture: pipe JSON ",
         "Prepare the pending commit before another commit: pipe JSON ",
     )
 
     def setUp(self):
-        self.runtime = runpy.run_path(str(ROOT / "scripts/lib/capture-owner.py"))
+        self.runtime = runpy.run_path(str(self.owner_path))
         self.binding = {"python": "/fixture/python", "bundle": "/fixture/bundle"}
         self.arguments = [
             "prepare",
@@ -91,13 +93,76 @@ class GuidanceCompatibilityTest(unittest.TestCase):
                             self.binding,
                         )
 
+    def test_only_a_sibling_setup_skill_supplies_a_release_pin(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            checkout = parent / "checkout"
+            owner = checkout / self.owner_path.relative_to(ROOT)
+            owner.parent.mkdir(parents=True)
+            shutil.copyfile(self.owner_path, owner)
+            setup = Path("skills/setup/scripts")
+            source = ROOT / "packages/codex" / setup
+            unrelated = checkout / "packages/codex/skills" if self.packaged else parent
+            shutil.copytree(source, unrelated / setup)
+            sibling = checkout / "packages/codex" / setup
+            if self.packaged:
+                shutil.copytree(source, sibling)
+            runtime = runpy.run_path(str(owner))
+            with mock.patch.object(runpy, "run_path", wraps=runpy.run_path) as load:
+                pin = runtime["codex_pin"]()
+            if self.packaged:
+                reader = sibling / "bootstrap-runtime.py"
+                load.assert_called_once_with(str(reader))
+                self.assertEqual(pin["repository"], "nhangen/obsidian-mcp")
+                self.assertRegex(pin["releaseId"], r"^[0-9a-f]{64}$")
+                reader.unlink()
+                reader.symlink_to(unrelated / setup / reader.name)
+                with mock.patch.object(runpy, "run_path", wraps=runpy.run_path) as load:
+                    with self.assertRaisesRegex(runtime["OwnershipError"], "reader unavailable"):
+                        runtime["codex_pin"]()
+                load.assert_not_called()
+            else:
+                load.assert_not_called()
+                self.assertIsNone(pin)
+
+    def test_drift_names_both_identities_only_when_they_differ(self):
+        drift = self.runtime["codex_drift"]
+        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.9"}
+        for record, pin in (
+            (None, pinned),
+            ({"releaseId": "a" * 64}, pinned),
+            ({"releaseId": "a" * 64}, None),
+            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.9"}),
+            ({}, pinned),
+            ({"releaseId": 7}, pinned),
+            ({"releaseId": "a" * 64}, "not a pin"),
+        ):
+            with self.subTest(record=record, pin=pin):
+                self.assertIsNone(drift(record, pin))
+        older = {"releaseId": "b" * 64, "tag": "client-v0.3.8"}
+        self.assertEqual(
+            drift(older, pinned),
+            dict(
+                release_id="b" * 64,
+                pinned_release_id="a" * 64,
+                pinned_tag="client-v0.3.9",
+                upgrade=(
+                    "re-run codex-activate against the pinned release directory "
+                    "with --create-profile; an existing attached profile cannot "
+                    "be rebound"
+                ),
+            ),
+        )
+        # A binding newer than the pin is drift too; setup reports both directions.
+        self.assertEqual(
+            sorted(drift(pinned, older)),
+            ["pinned_release_id", "pinned_tag", "release_id", "upgrade"],
+        )
+
 
 class PackagedGuidanceCompatibilityTest(GuidanceCompatibilityTest):
-    def setUp(self):
-        super().setUp()
-        self.runtime = runpy.run_path(str(
-            ROOT / "packages/codex/skills/commit-capture/scripts/lib/capture-owner.py"
-        ))
+    owner_path = ROOT / "packages/codex/skills/commit-capture/scripts/lib/capture-owner.py"
+    packaged = True
 
 
 class ActivationTest(unittest.TestCase):
@@ -202,6 +267,17 @@ class ActivationTest(unittest.TestCase):
         result = self.activation()
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+
+    def runtime_pin(self):
+        """The packaged release pin the installed copy reads."""
+        bootstrap = runpy.run_path(
+            str(self.installed / "skills/setup/scripts/bootstrap-runtime.py")
+        )
+        return bootstrap["read_pin"]()
+
+    @property
+    def binding_keys(self):
+        return ("profile", "bundle", "externalReleaseSha256", "releaseId", "python")
 
     def record_path(self):
         return (
@@ -2094,6 +2170,86 @@ print(json.dumps(results))
         self.assertEqual(json.loads(result.stdout)["codex_home"], str(missing))
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(missing.exists())
+
+    def test_status_reports_release_drift_without_rewriting_state(self):
+        # A pin bump leaves a working but older capture: activation keeps the
+        # release it ran with and a profile cannot be rebound, so status has to
+        # name both identities and the upgrade path, and stay read-only.
+        self.activate()
+        path = self.record_path()
+        value = json.loads(path.read_bytes())
+        pinned = self.runtime_pin()["releaseId"]
+        # Simulate a binding activated against an older client than the pin.
+        value["releaseId"] = "0" * 64
+        value["retained_profiles"] = [
+            {key: value[key] for key in self.binding_keys}
+        ]
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        before = self.snapshot()
+        result = self.cli("codex-status", "--codex-home", str(self.home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["status"], "configured")
+        self.assertEqual(
+            status["release_drift"],
+            dict(
+                release_id="0" * 64,
+                pinned_release_id=pinned,
+                pinned_tag=self.runtime_pin()["tag"],
+                upgrade=status["release_drift"]["upgrade"],
+            ),
+        )
+        self.assertIn("--create-profile", status["release_drift"]["upgrade"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_status_omits_drift_when_the_binding_matches_the_pin(self):
+        self.activate()
+        path = self.record_path()
+        value = json.loads(path.read_bytes())
+        pinned = self.runtime_pin()["releaseId"]
+        value["releaseId"] = pinned
+        value["retained_profiles"] = [
+            {key: value[key] for key in self.binding_keys}
+        ]
+        path.write_text(json.dumps(value))
+        path.chmod(0o600)
+        result = self.cli("codex-status", "--codex-home", str(self.home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(result.stdout)
+        self.assertEqual(status["status"], "configured")
+        self.assertNotIn("release_drift", status)
+
+    def test_status_keeps_configuration_when_packaged_drift_is_unavailable(self):
+        self.activate()
+        ownership = json.loads(self.record_path().read_bytes())
+        scripts = self.installed / "skills/setup/scripts"
+        reader = scripts / "bootstrap-runtime.py"
+        pin = scripts / (self.runtime_pin()["tag"] + ".pin.json")
+        for path, replacement, diagnostic in (
+            (reader, None, "pin reader unavailable"),
+            (pin, None, "pin unreadable or invalid"),
+            (pin, b"{}", "pin unreadable or invalid"),
+        ):
+            with self.subTest(path=path.name, replacement=replacement):
+                original = path.read_bytes()
+                try:
+                    if replacement is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(replacement)
+                    before = self.snapshot()
+                    result = self.cli("codex-status")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    status = json.loads(result.stdout)
+                    self.assertEqual(status["status"], "configured")
+                    self.assertEqual(status["ownership"], ownership)
+                    self.assertIn("global_ownership", status)
+                    self.assertNotIn("release_drift", status)
+                    self.assertIn(diagnostic, status.get("release_drift_error", ""))
+                    self.assertEqual(self.snapshot(), before)
+                finally:
+                    path.write_bytes(original)
 
     def test_corrupt_inventory_on_key_miss_never_falls_back_to_dormant(self):
         self.activate()
