@@ -528,19 +528,19 @@ class LoaderTest(unittest.TestCase):
                         current.symlink_to("releases/" + bundle.name)
                 self.assert_unchanged_capture()
 
-    def test_unpinned_current_release_says_to_rerun_setup_with_apply(self):
+    def test_unpinned_current_release_names_the_runtime_bootstrap(self):
         self.runtime()
         self.configure("--apply")
-        # A pin bump that never finished installing leaves `current` on a release the
-        # packaged pin no longer names. That has to be reported as a mismatch instead of
-        # the generic verification failure, because the fix is rerunning setup. (#294)
+        record = self.codex_home / "obsidian-connection.json"
+        original_record = record.read_bytes()
+        original_slot = (self.prefix / "current").readlink()
         pin_path = self.package / "skills/setup/scripts/client-v0.3.9.pin.json"
         original = pin_path.read_bytes()
         pin = json.loads(original)
         pin["releaseId"] = "f" * 64
         pin_path.write_text(json.dumps(pin))
         try:
-            result = subprocess.run(
+            read = subprocess.run(
                 [
                     sys.executable,
                     "-I",
@@ -554,13 +554,22 @@ class LoaderTest(unittest.TestCase):
                 text=True,
                 timeout=20,
             )
-            self.assertEqual(result.returncode, 64, result.stderr)
-            self.assertEqual(result.stdout, "")
-            self.assertIn(
-                "obsidian connection: installed runtime does not match the packaged "
-                "release pin; run setup again with --apply",
-                result.stderr,
-            )
+            setup = self.configure("--apply", expected=64)
+            for command, result in (("read", read), ("setup --apply", setup)):
+                with self.subTest(command=command):
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(
+                        "installed runtime does not match the packaged release pin",
+                        result.stderr,
+                    )
+                    self.assertIn(
+                        'python3 -I -B "<installed-plugin>/skills/setup/scripts/bootstrap-runtime.py" '
+                        '--prefix "<configured-runtime-prefix>" --apply',
+                        result.stderr,
+                    )
+            self.assertEqual(record.read_bytes(), original_record)
+            self.assertEqual((self.prefix / "current").readlink(), original_slot)
         finally:
             pin_path.write_bytes(original)
         self.configure("--apply")

@@ -196,7 +196,9 @@ def admitted(value):
         if slots["current"] != pin["releaseId"]:
             fail(
                 "installed runtime does not match the packaged release pin; "
-                "run setup again with --apply"
+                "run setup again with --apply using the runtime bootstrap: "
+                'python3 -I -B "<installed-plugin>/skills/setup/scripts/bootstrap-runtime.py" '
+                '--prefix "<configured-runtime-prefix>" --apply'
             )
         bundle = prefix / "releases" / slots["current"]
         CAPTURE["codex_verify"](
