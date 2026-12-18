@@ -230,12 +230,12 @@ fi
 # escalated. The task was silently lost. A refusal must instead withhold state, exactly
 # as a live symlink does (#237), so the transition stays refirable.
 V17="$TMP/vault17"; mkdir -p "$V17/.vaultkeeper-quarantine" "$V17/CEO/alerts"
-OUT17="$TMP/outside17"; : > "$OUT17"
+OUT17="$TMP/outside17"
 ln -s "$OUT17" "$V17/CEO/inbox.md"
 echo c > "$V17/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
 ERR17="$(keeper_monitor_tick "$V17" "" "test-host" 2>&1 >/dev/null)" \
   && fail "dangling inbox symlink reported success"
-[ ! -s "$OUT17" ] || fail "dangling inbox symlink wrote through; sentinel has: $(cat "$OUT17")"
+[ ! -e "$OUT17" ] || fail "dangling inbox symlink created its target"
 grep -qF "is a symlink or does not resolve to itself" <<<"$ERR17" \
   || fail "dangling inbox symlink was silent; got: $ERR17"
 [ ! -f "$(keeper_cache_dir "$V17")/monitor.state" ] \
@@ -325,5 +325,30 @@ OUT20="$(keeper_monitor_tick "$V20" "" "test-host" 2>&1)" \
 [ -f "$V20/CEO/alerts/vaultkeeper-quarantine.md" ] \
   || fail "absent inbox suppressed the alert that does not depend on it"
 [ -f "$(keeper_cache_dir "$V20")/monitor.state" ] || fail "absent inbox withheld state"
+
+# 21. A failed quarantine append still allows an independent gaps escalation.
+(
+  vault="$TMP/vault21"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  touch "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  lock_calls=0
+  keeper_with_lock() {
+    lock_calls=$((lock_calls + 1))
+    [ "$lock_calls" -ne 1 ] || return 2
+    shift
+    "$@"
+  }
+  rc=0
+  keeper_monitor_tick "$vault" "$CAND_GAPS" "test-host" || rc=$?
+  [ "$rc" -ne 0 ] || fail "quarantine append failure reported success"
+  [ "$lock_calls" -eq 2 ] || fail "quarantine append failure skipped the gaps lock"
+  grep -qF 'Frontmatter gaps grew' "$vault/CEO/inbox.md" || fail "quarantine append failure suppressed gaps escalation"
+  ! grep -qF 'Resolve' "$vault/CEO/inbox.md" || fail "failed quarantine append reached the inbox"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  grep -qx 'quarantine_status=firing' "$state" || fail "failed quarantine append suppressed quarantine state"
+  grep -qx 'gap_status=firing' "$state" || fail "failed quarantine append suppressed gaps state"
+)
 
 echo "PASS: vaultkeeper-monitor"

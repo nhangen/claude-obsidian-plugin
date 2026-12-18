@@ -120,11 +120,6 @@ _km_iso8601() {
 # and is unaffected.
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
-  # rc is the tick's running result and must stay the last name bound here: a `local`
-  # statement returns 0, so the alerts block below — which sets rc=1 and then declares its
-  # own locals — only survives when nothing rebinds rc after it. erc is the per-branch
-  # scratch used by the inbox gate, empty at entry so a stale `erc=$?` from an earlier
-  # branch cannot be read as a live result.
   local cache_dir state_file now now_iso rc=0 erc
   # alert_failed records that an alert could not be published (#251). Every site that sets
   # it also sets rc=1, so the tick reports failure; the flag exists because rc alone does
@@ -271,8 +266,9 @@ EOF
       # classified rather than tested with -f (#251): a dangling symlink is a refusal and
       # withholds state, a non-file is a failure, and only an absent inbox skips quietly.
       if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ]; then
+        erc=0
         _km_inbox_gate "$vault/CEO/inbox.md" || erc=$?
-        case "${erc:-0}" in
+        case "$erc" in
           0)
             _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
               "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
@@ -323,8 +319,9 @@ EOF
       # Escalate to inbox.md strictly on clear -> firing transition, with the same
       # destination classification as the quarantine escalation (#251).
       if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ]; then
+        erc=0
         _km_inbox_gate "$vault/CEO/inbox.md" || erc=$?
-        case "${erc:-0}" in
+        case "$erc" in
           0)
             _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
               "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
