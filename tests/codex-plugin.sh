@@ -53,7 +53,6 @@ assert skill.startswith("---\nname: commit-capture\ndescription:")
 assert "commit-meta.sh" in skill
 assert "--skip-if-hash" in skill
 assert "awesomemotive/*" in skill
-assert "altamira2/mtf-builder" in skill
 assert "git remote get-url" not in skill
 assert "source: codex" in skill
 

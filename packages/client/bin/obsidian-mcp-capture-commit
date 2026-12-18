@@ -41,11 +41,6 @@ REQUIRED_TOOL_FIELDS = {
 IMPLEMENTED_INITIALIZE_PROTOCOLS = ("2025-11-25",)
 REQUIRED_INITIALIZE_TRANSPORTS = ("stdio", "streamable-http")
 MATRIX_STATUSES = {"supported", "compatibility", "planned"}
-MTF_REPOSITORIES = {
-    "altamira2/mtf-builder",
-    "altamira2_mtf-builder",
-    "local/mtf-builder",
-}
 
 
 class CaptureError(Exception):
@@ -472,10 +467,7 @@ def validate_metadata(metadata, event):
 
 
 def capture_target(metadata):
-    repository = metadata["org_repo"]
-    if repository in MTF_REPOSITORIES:
-        return f"Altamira/mtf-builder/commits/{metadata['date']}-mtf-builder-commits.md"
-    return f"Projects/Development/{repository}/{metadata['date']}.md"
+    return f"Projects/Development/{metadata['org_repo']}/{metadata['date']}.md"
 
 
 def capture_arguments(metadata, context):

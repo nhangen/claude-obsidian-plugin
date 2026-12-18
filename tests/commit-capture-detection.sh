@@ -6,7 +6,7 @@
 # Two regressions, both silent:
 #   1. The gate required the "[branch hash]" summary line in the tool output.
 #      `git commit -q` prints nothing, so every quiet commit was skipped and its
-#      capture lost — 12 days of mtf-builder history, discovered 2026-07-28.
+#      capture lost — 12 days of repository history, discovered 2026-07-28.
 #   2. The derivation matched SSH and github.com only, so an HTTPS GitLab remote
 #      fell through to local/<repo>. The same repo was captured under three
 #      different org_repo values and its notes landed in three folders.
@@ -68,9 +68,9 @@ case "\$*" in
   "rev-parse --abbrev-ref HEAD") echo nh/feat/test ;;
   "diff --name-only HEAD~1..HEAD") echo foo.txt ;;
   "remote get-url origin") echo "${remote}" ;;
-  "rev-parse --show-toplevel") echo "/tmp/mtf-builder" ;;
+  "rev-parse --show-toplevel") echo "/tmp/example-repo" ;;
   # Where the repository really is, which in a worktree the toplevel does not say.
-  "rev-parse --git-common-dir") echo "/tmp/mtf-builder/.git" ;;
+  "rev-parse --git-common-dir") echo "/tmp/example-repo/.git" ;;
   "rev-parse HEAD") echo 0123456789abcdef0123456789abcdef01234567 ;;
   # The post-hook asks git what the HEAD move was: is the snapshot's sha an
   # ancestor, and did we commit it. Answer yes to both — these cases are about
@@ -113,7 +113,7 @@ seed_snapshot() {
     cc_snapshot_key "$payload"
   )"
   mkdir -p "${STATE_HOME:?}/claude-obsidian/pre-commit-head"
-  printf 'sha=%s\nroot=/tmp/mtf-builder\nintent=\n' "1111111111111111111111111111111111111111" \
+  printf 'sha=%s\nroot=/tmp/example-repo\nintent=\n' "1111111111111111111111111111111111111111" \
     > "${STATE_HOME}/claude-obsidian/pre-commit-head/${key}"
 }
 
@@ -249,11 +249,11 @@ check_org_repo() {
   esac
 }
 
-check_org_repo "https://gitlab.com/altamira2/mtf-builder.git" "altamira2/mtf-builder"
-check_org_repo "https://gitlab.com/altamira2/mtf-builder"     "altamira2/mtf-builder"
+check_org_repo "https://gitlab.com/example-org/example-repo.git" "example-org/example-repo"
+check_org_repo "https://gitlab.com/example-org/example-repo"     "example-org/example-repo"
 check_org_repo "git@github.com:nhangen/test.git"              "nhangen/test"
 check_org_repo "https://github.com/nhangen/test.git"          "nhangen/test"
-check_org_repo "git@gitlab.com:altamira2/mtf-builder.git"     "altamira2/mtf-builder"
+check_org_repo "git@gitlab.com:example-org/example-repo.git"     "example-org/example-repo"
 # GitLab subgroups (#64): org_repo is always exactly two segments, so the note
 # lands two levels under Projects/Development/ like every other repo. Everything
 # above the repository folds into the first segment; the repository stays the
@@ -262,8 +262,8 @@ check_org_repo "git@gitlab.com:altamira2/mtf-builder.git"     "altamira2/mtf-bui
 check_org_repo "https://gitlab.com/group/sub/repo.git"        "group-sub/repo"
 check_org_repo "https://gitlab.com/g/sub1/sub2/repo.git"      "g-sub1-sub2/repo"
 check_org_repo "git@gitlab.com:group/sub/repo.git"            "group-sub/repo"
-check_org_repo "ssh://git@gitlab.com:2222/altamira2/mtf-builder.git" "altamira2/mtf-builder"
-check_org_repo "https://gitlab.com/altamira2/mtf-builder/"    "altamira2/mtf-builder"
+check_org_repo "ssh://git@gitlab.com:2222/example-org/example-repo.git" "example-org/example-repo"
+check_org_repo "https://gitlab.com/example-org/example-repo/"    "example-org/example-repo"
 check_org_repo "https://user@gitlab.com/org/repo.git"         "org/repo"
 check_org_repo "https://oauth2:ghp_SECRET@gitlab.com:8443/org/repo.git" "org/repo"
 # No port: without the userinfo strip this yields ghp_SECRET@gitlab.com/org/repo,
@@ -289,8 +289,8 @@ case "$OUT" in
   *'repo_name=repo '*|*'repo_name=repo') : ;;
   *) fail "a subgroup remote must still name the repository, not the folded group path"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
-check_org_repo "file:///srv/git/repo.git"                     "local/mtf-builder"
-check_org_repo "/srv/git/bare-repo"                           "local/mtf-builder"
+check_org_repo "file:///srv/git/repo.git"                     "local/example-repo"
+check_org_repo "/srv/git/bare-repo"                           "local/example-repo"
 
 # --- 9. every git call names the repository it is about ----------------------
 # The hook's own cwd is the wrong repo whenever the command changed directory —

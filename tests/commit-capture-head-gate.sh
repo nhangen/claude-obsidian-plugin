@@ -120,7 +120,7 @@ run_post_verbose() {
 reset_state() { rm -rf "${STATE_HOME:?}/claude-obsidian"; }
 
 REPO="$WORK/repo"
-mkrepo "$REPO" "https://gitlab.com/altamira2/mtf-builder.git"
+mkrepo "$REPO" "https://gitlab.com/example-org/example-repo.git"
 commit_in "$REPO" "seed commit"
 
 # --- 1. a commit that lands between pre and post is captured -----------------
@@ -130,7 +130,7 @@ run_pre "$P"
 commit_in "$REPO" "real work"
 run_post_verbose "$P"
 case "$POST_OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "a commit that landed during the call was not captured"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 [ -z "$POST_ERR" ] || fail "a successful capture wrote to stderr: $POST_ERR"
@@ -718,7 +718,7 @@ run_pre "$P_PRE"
 commit_in "$REPO" "work behind a wrapper"
 run_post_verbose "$P_POST"
 case "$POST_OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "a commit whose command was rewritten to 'rtk git' between pre and post was lost"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 # And the snapshot must be consumed, not leaked until the daily sweep.
@@ -745,7 +745,7 @@ h = d["hookSpecificOutput"]
 assert h["hookEventName"] == "PostToolUse", h
 ctx = h["additionalContext"]
 assert "obsidian-commit-capture: hash=" in ctx, ctx
-assert "org_repo=altamira2/mtf-builder" in ctx, ctx
+assert "org_repo=example-org/example-repo" in ctx, ctx
 EOF
 
 # A diagnostic travels the same way — a "not captured" line printed as bare text
@@ -943,10 +943,10 @@ case "$POST_OUT" in
   *) fail "a commit made in a worktree was not captured at all"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 GOT_NAME="$(printf '%s' "$POST_OUT" | sed -n 's/.*repo_name=\([^ |]*\).*/\1/p')"
-[ "$GOT_NAME" = "mtf-builder" ] \
-  || fail "repo_name=${GOT_NAME:-<absent>}, expected mtf-builder — a note filed from a PR worktree must not be tagged with the checkout directory"$'\n'"got: $POST_OUT"
+[ "$GOT_NAME" = "example-repo" ] \
+  || fail "repo_name=${GOT_NAME:-<absent>}, expected example-repo — a note filed from a PR worktree must not be tagged with the checkout directory"$'\n'"got: $POST_OUT"
 case "$POST_OUT" in
-  *'org_repo=altamira2/mtf-builder'*) : ;;
+  *'org_repo=example-org/example-repo'*) : ;;
   *) fail "a worktree commit was filed under the wrong org_repo"$'\n'"got: $POST_OUT" ;;
 esac
 
@@ -1013,6 +1013,56 @@ case "$POST_OUT" in
   *hash=*) : ;;
   *) fail "a rebase operation was not captured"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
+
+# The hook's pending target must match the keeper's canonical destination.
+for ROUTE in altamira2 local unqualified; do
+  reset_state
+  ORG="$ROUTE"
+  ALIAS_REPO="$WORK/$ROUTE/mtf-builder"
+  mkrepo "$ALIAS_REPO" "https://gitlab.com/altamira2/mtf-builder.git"
+  case "$ROUTE" in
+    local) git -C "$ALIAS_REPO" remote remove origin ;;
+    unqualified)
+      git -C "$ALIAS_REPO" remote set-url origin "https://gitlab.com/altamira2_mtf-builder.git"
+      ORG=local
+      ;;
+  esac
+  commit_in "$ALIAS_REPO" "seed canonical capture"
+  P="$(payload 'git commit -q -m canonical' "$ALIAS_REPO" "canonical-$ROUTE")"
+  run_pre "$P"
+  commit_in "$ALIAS_REPO" "canonical capture"
+  run_post_verbose "$P"
+  case "$POST_OUT" in
+    *"org_repo=$ORG/mtf-builder |"*) : ;;
+    *) fail "expected capture metadata for $ORG/mtf-builder: $POST_ERR" ;;
+  esac
+
+  CAPTURE_DATE="$(printf '%s' "$POST_OUT" | sed -n 's/.* | date=\([0-9-]*\) | time=.*/\1/p')"
+  [ -n "$CAPTURE_DATE" ] || fail "capture date missing for $ORG/mtf-builder"
+  CAPTURE_HASH="$(git -C "$ALIAS_REPO" rev-parse HEAD)"
+  TARGET="Projects/Development/$ORG/mtf-builder/$CAPTURE_DATE.md"
+  PENDING=("$STATE_HOME/claude-obsidian/capture-ownership/pending-commits/"*.json)
+  [ "${#PENDING[@]}" -eq 1 ] && [ -f "${PENDING[0]}" ] || fail "expected one pending capture for $ORG/mtf-builder"
+  python3 - "${PENDING[0]}" "$CAPTURE_HASH" "$TARGET" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record["hash"] == sys.argv[2], record
+assert record["target"] == sys.argv[3], (record["target"], sys.argv[3])
+PYTHON
+
+  mkdir -p "$WORK/vault"
+  printf 'Capture context\n' > "$WORK/capture-body"
+  XDG_STATE_HOME="$STATE_HOME" bash "$ROOT_DIR/scripts/keeper" append \
+    --vault "$WORK/vault" --target "$TARGET" --body-file "$WORK/capture-body" \
+    --section "## 12:00 $CAPTURE_HASH" --skip-if-hash "$CAPTURE_HASH" >/dev/null
+  [ ! -e "${PENDING[0]}" ] || fail "keeper left the canonical capture pending for $ORG/mtf-builder"
+  [ -f "$STATE_HOME/claude-obsidian/capture-ownership/acknowledged-commits/${PENDING[0]##*/}" ] \
+    || fail "keeper did not archive the matching capture for $ORG/mtf-builder"
+  grep -qF "$CAPTURE_HASH" "$WORK/vault/$TARGET" || fail "keeper did not write the expected commit heading"
+done
 
 # --- wiring: both halves are registered on Bash ------------------------------
 # The pair is one mechanism. Shipping the post-hook without the pre-hook turns
