@@ -28,13 +28,15 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 
 class GuidanceCompatibilityTest(unittest.TestCase):
+    owner_path = ROOT / "scripts/lib/capture-owner.py"
+    packaged = False
     prefixes = (
         "Prepare the pending capture: pipe JSON ",
         "Prepare the pending commit before another commit: pipe JSON ",
     )
 
     def setUp(self):
-        self.runtime = runpy.run_path(str(ROOT / "scripts/lib/capture-owner.py"))
+        self.runtime = runpy.run_path(str(self.owner_path))
         self.binding = {"python": "/fixture/python", "bundle": "/fixture/bundle"}
         self.arguments = [
             "prepare",
@@ -92,74 +94,36 @@ class GuidanceCompatibilityTest(unittest.TestCase):
                         )
 
     def test_only_a_sibling_setup_skill_supplies_a_release_pin(self):
-        # Both shipped copies sit three levels under their package root, and an
-        # installed plugin keeps scripts/ and skills/ as siblings there, so only
-        # the packaged twin has a pin to read. A checkout reports no pin rather
-        # than guessing one from an unrelated directory.
-        # An installed plugin keeps scripts/ and skills/ as siblings of one
-        # package root, so the sibling skill lives three levels above the
-        # library's parent for a packaged copy, and four for a checkout.
-        here = Path(self.runtime["__file__"]).resolve().parent
-        pins = self.runtime["codex_pins"]()
-        self.assertEqual(
-            pins,
-            tuple(
-                candidate
-                for candidate in (
-                    here.parents[2] / "skills/setup/scripts/bootstrap-runtime.py",
-                    here.parents[3] / "skills/setup/scripts/bootstrap-runtime.py",
-                )
-                if candidate.is_file()
-            ),
-        )
-        if pins:
-            # The pin only ever resolves through a sibling setup skill, never by
-            # walking up out of the package it belongs to.
-            roots = (here.parents[2], here.parents[3])
-            for candidate in pins:
-                self.assertIn(candidate.parents[3], roots)
-            pin = self.runtime["codex_pin"]()
-            self.assertEqual(pin["repository"], "nhangen/obsidian-mcp")
-            self.assertRegex(pin["tag"], r"^client-v[0-9]+\.[0-9]+\.[0-9]+$")
-            self.assertRegex(pin["releaseId"], r"^[0-9a-f]{64}$")
-            for entry in pin["assets"].values():
-                self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
-                self.assertGreater(entry["size"], 0)
-        else:
-            self.assertIsNone(self.runtime["codex_pin"]())
-
-    def test_unreadable_packaged_pin_closes_status_instead_of_hiding_drift(self):
-        pins = self.runtime["codex_pins"]()
-        if not pins:
-            self.skipTest("NOT_APPLICABLE: this copy ships no packaged release pin")
-        bootstrap = self.runtime["codex_pin"]
-        loader = bootstrap.__globals__["runpy"]
-        original = loader.run_path
-
-        def unreadable(script):
-            if Path(script) == pins[0]:
-                raise OSError("pin unreadable")
-            return original(script)
-
-        with mock.patch.object(loader, "run_path", unreadable):
-            with self.assertRaisesRegex(
-                self.runtime["OwnershipError"], "drift unreported"
-            ):
-                bootstrap()
-        self.assertIs(loader.run_path, original)
-
-        def invalid_pin(script):
-            namespace = original(script)
-            namespace["read_pin"] = lambda: (_ for _ in ()).throw(
-                namespace["BootstrapError"]("packaged release pin is invalid")
-            )
-            return namespace
-
-        with mock.patch.object(loader, "run_path", invalid_pin):
-            with self.assertRaisesRegex(
-                self.runtime["OwnershipError"], "packaged release pin is invalid"
-            ):
-                bootstrap()
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve()
+            checkout = parent / "checkout"
+            owner = checkout / self.owner_path.relative_to(ROOT)
+            owner.parent.mkdir(parents=True)
+            shutil.copyfile(self.owner_path, owner)
+            setup = Path("skills/setup/scripts")
+            source = ROOT / "packages/codex" / setup
+            unrelated = checkout / "packages/codex/skills" if self.packaged else parent
+            shutil.copytree(source, unrelated / setup)
+            sibling = checkout / "packages/codex" / setup
+            if self.packaged:
+                shutil.copytree(source, sibling)
+            runtime = runpy.run_path(str(owner))
+            with mock.patch.object(runpy, "run_path", wraps=runpy.run_path) as load:
+                pin = runtime["codex_pin"]()
+            if self.packaged:
+                reader = sibling / "bootstrap-runtime.py"
+                load.assert_called_once_with(str(reader))
+                self.assertEqual(pin["repository"], "nhangen/obsidian-mcp")
+                self.assertRegex(pin["releaseId"], r"^[0-9a-f]{64}$")
+                reader.unlink()
+                reader.symlink_to(unrelated / setup / reader.name)
+                with mock.patch.object(runpy, "run_path", wraps=runpy.run_path) as load:
+                    with self.assertRaisesRegex(runtime["OwnershipError"], "reader unavailable"):
+                        runtime["codex_pin"]()
+                load.assert_not_called()
+            else:
+                load.assert_not_called()
+                self.assertIsNone(pin)
 
     def test_drift_names_both_identities_only_when_they_differ(self):
         drift = self.runtime["codex_drift"]
@@ -197,11 +161,8 @@ class GuidanceCompatibilityTest(unittest.TestCase):
 
 
 class PackagedGuidanceCompatibilityTest(GuidanceCompatibilityTest):
-    def setUp(self):
-        super().setUp()
-        self.runtime = runpy.run_path(str(
-            ROOT / "packages/codex/skills/commit-capture/scripts/lib/capture-owner.py"
-        ))
+    owner_path = ROOT / "packages/codex/skills/commit-capture/scripts/lib/capture-owner.py"
+    packaged = True
 
 
 class ActivationTest(unittest.TestCase):
@@ -2258,6 +2219,37 @@ print(json.dumps(results))
         status = json.loads(result.stdout)
         self.assertEqual(status["status"], "configured")
         self.assertNotIn("release_drift", status)
+
+    def test_status_keeps_configuration_when_packaged_drift_is_unavailable(self):
+        self.activate()
+        ownership = json.loads(self.record_path().read_bytes())
+        scripts = self.installed / "skills/setup/scripts"
+        reader = scripts / "bootstrap-runtime.py"
+        pin = scripts / (self.runtime_pin()["tag"] + ".pin.json")
+        for path, replacement, diagnostic in (
+            (reader, None, "pin reader unavailable"),
+            (pin, None, "pin unreadable or invalid"),
+            (pin, b"{}", "pin unreadable or invalid"),
+        ):
+            with self.subTest(path=path.name, replacement=replacement):
+                original = path.read_bytes()
+                try:
+                    if replacement is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(replacement)
+                    before = self.snapshot()
+                    result = self.cli("codex-status")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    status = json.loads(result.stdout)
+                    self.assertEqual(status["status"], "configured")
+                    self.assertEqual(status["ownership"], ownership)
+                    self.assertIn("global_ownership", status)
+                    self.assertNotIn("release_drift", status)
+                    self.assertIn(diagnostic, status.get("release_drift_error", ""))
+                    self.assertEqual(self.snapshot(), before)
+                finally:
+                    path.write_bytes(original)
 
     def test_corrupt_inventory_on_key_miss_never_falls_back_to_dormant(self):
         self.activate()

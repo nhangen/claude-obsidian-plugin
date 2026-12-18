@@ -297,6 +297,8 @@ pin bump leaves an older client capturing without failing. The upgrade path is t
 run the activation plan above again against the pinned release directory with a
 new `--create-profile` and a new private profile; the retained older profile keeps
 its own evidence and drain inventory instead of being rewritten.
+If the packaged pin cannot be read, `codex-status` reports a
+`release_drift_error` alongside the configured binding.
 
 Before apply, stop older Codex sessions and cached writers, upgrade their guards,
 inspect legacy history, and resolve pending captures through their original

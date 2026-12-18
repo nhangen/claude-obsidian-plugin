@@ -1701,46 +1701,27 @@ def validate_codex_record(value, home):
     return value
 
 
-def codex_pins():
-    """Candidate locations of the packaged setup skill's pin reader.
-
-    Both shipped copies sit three levels under their package root
-    (`scripts/lib/` and `skills/commit-capture/scripts/lib/`), and an installed
-    plugin keeps `scripts/` and `skills/` as siblings there, so the packaged
-    pin is `<package>/skills/setup/scripts/bootstrap-runtime.py`. A checkout
-    keeps only the canonical copy under `scripts/lib/` and mirrors it at
-    packaging time, so it has no sibling skill to load and reports no pin.
-    """
-    here = Path(__file__).resolve().parent
-    return tuple(
-        candidate
-        for candidate in (
-            here.parents[2] / "skills/setup/scripts/bootstrap-runtime.py",
-            here.parents[3] / "skills/setup/scripts/bootstrap-runtime.py",
-        )
-        if candidate.is_file()
-    )
-
-
 def codex_pin():
-    """Return the packaged release pin, or None when no pin ships alongside."""
-    pins = codex_pins()
-    if not pins:
+    """Read the Codex package's sibling setup pin when running the packaged copy."""
+    here = Path(__file__).resolve().parent
+    if here.parts[-4:] != ("skills", "commit-capture", "scripts", "lib"):
         return None
-    bootstrap = None
-    for script in pins:
-        try:
-            bootstrap = runpy.run_path(str(script))
-        except OwnershipError:
-            raise
-        except Exception as error:
-            raise OwnershipError(
-                "packaged release pin unavailable; Codex capture drift unreported"
-            ) from error
+    reader = here.parents[2] / "setup/scripts/bootstrap-runtime.py"
+    reader_error = "packaged release pin reader unavailable; Codex capture drift unreported"
     try:
-        return bootstrap["read_pin"]()
-    except bootstrap["BootstrapError"] as error:
-        raise OwnershipError(str(error)) from error
+        if reader.resolve(strict=True) != reader or not reader.is_file():
+            raise OwnershipError(reader_error)
+        read_pin = runpy.run_path(str(reader))["read_pin"]
+    except OwnershipError:
+        raise
+    except Exception as error:
+        raise OwnershipError(reader_error) from error
+    try:
+        return read_pin()
+    except Exception as error:
+        raise OwnershipError(
+            "packaged release pin unreadable or invalid; Codex capture drift unreported"
+        ) from error
 
 
 def codex_drift(record, pin):
@@ -2999,9 +2980,14 @@ def codex_main():
                 global_ownership=ownership(read_only=True),
             )
             if record is not None:
-                drift = codex_drift(record, codex_pin())
-                if drift is not None:
-                    result["release_drift"] = drift
+                try:
+                    pin = codex_pin()
+                except OwnershipError as error:
+                    result["release_drift_error"] = str(error)
+                else:
+                    drift = codex_drift(record, pin)
+                    if drift is not None:
+                        result["release_drift"] = drift
         else:
             result = codex_transition(args, home)
     except (
