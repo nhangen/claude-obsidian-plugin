@@ -153,19 +153,27 @@ for LIB in \
       [ ! -e "$PM/outside-dir/rel.md" ] || fail "swap wrote through relative symlinked parent directory"
     )
 
-    # Two-hop shape: the *last* parent component is a real directory, so a guard that only
-    # looked at dirname-of-the-target would wave it through and the mv would land outside
-    # the vault. The walk has to keep going up until the symlink is found (#249).
-    mkdir -p "$PM/realdir/inner" "$PM/realdir/sym-parent/outside"
+    # Two links lead to a sibling fixture whose final parent is a real directory.
+    HOP_FIXTURE="$(mktemp -d "$TMP/two-hop-XXXXXX")"
+    mkdir -p "$PM/realdir/inner" "$HOP_FIXTURE/outside"
+    ln -s "$HOP_FIXTURE" "$PM/realdir/sym-parent"
     ln -s "../sym-parent" "$PM/realdir/inner/sym"
+    HOP_REAL="$HOP_FIXTURE/outside/note.md"
+    HOP_TARGET="$PM/realdir/inner/sym/outside/note.md"
+    printf 'original\n' > "$HOP_REAL"
+    [ -L "$PM/realdir/inner/sym" ] && [ -L "$PM/realdir/sym-parent" ] \
+      && [ "$HOP_TARGET" -ef "$HOP_REAL" ] || fail "two-hop fixture does not resolve to the sibling sentinel"
+
     PT_HOP="$(mktemp "$PM/.t-XXXXXX")"
     printf 'two-hop\n' > "$PT_HOP"
-    if HOP_ERR="$(keeper_swap_or_clean "$PT_HOP" "$PM/realdir/inner/sym/outside/note.md" 2>&1)"; then
-      fail "swap accepted target under a symlinked grandparent ($LIB)"
+    if HOP_ERR="$(keeper_swap_or_clean "$PT_HOP" "$HOP_TARGET" 2>&1)"; then
+      fail "swap accepted target under a two-link parent chain ($LIB)"
+    else
+      [ "$?" -eq 1 ] || fail "swap returned an unexpected status for the two-link parent chain ($LIB)"
     fi
     grep -qF "parent directory is a symlink" <<<"$HOP_ERR" || fail "two-hop parent symlink rejection message missing; got: $HOP_ERR"
-    [ ! -e "$PT_HOP" ] || fail "staged temp was not discarded on two-hop parent symlink rejection"
-    [ ! -e "$PM/realdir/sym-parent/outside/note.md" ] || fail "swap wrote through a symlinked grandparent directory"
+    [ ! -e "$PT_HOP" ] && [ ! -L "$PT_HOP" ] || fail "staged temp was not discarded on two-hop parent symlink rejection"
+    cmp -s "$HOP_REAL" <(printf 'original\n') || fail "swap changed the sibling sentinel through the two-link chain"
 
     # Dangling symlinked parent: nothing to resolve, so the last two guards above do not
     # apply — the walk must refuse on the link itself rather than failing later at the mv
@@ -180,17 +188,15 @@ for LIB in \
     [ ! -e "$PT_DEAD" ] || fail "staged temp was not discarded on dangling parent symlink rejection"
     [ ! -e "$PM/nowhere/note.md" ] || fail "swap created a file under a dangling symlinked parent"
 
-    # Control: the refusal above must be the guard and not the filesystem. The same body of
-    # work through an equivalent real path has to succeed, so a future edit that rejects
-    # everything cannot pass these arms.
-    mkdir -p "$PM/realdir/inner/plain"
+    # The same update through the sibling fixture's real path must work.
     PT_OK="$(mktemp "$PM/.t-XXXXXX")"
-    printf 'plain-path\n' > "$PT_OK"
-    keeper_swap_or_clean "$PT_OK" "$PM/realdir/inner/plain/note.md" \
+    printf 'two-hop\n' > "$PT_OK"
+    keeper_swap_or_clean "$PT_OK" "$HOP_REAL" \
       || fail "swap refused a target whose parent chain is all real directories ($LIB)"
-    [ "$(cat "$PM/realdir/inner/plain/note.md")" = plain-path ] || fail "control swap did not write the target"
+    cmp -s "$HOP_REAL" <(printf 'two-hop\n') || fail "control swap did not update the sibling sentinel"
+    [ ! -e "$PT_OK" ] || fail "control swap left the staged temp behind"
 
-    rm -rf "$PM/sym-parent" "$PM/outside-dir" "$PM/realdir" "$PM/deadlink"
+    rm -rf "$PM/sym-parent" "$PM/outside-dir" "$PM/realdir" "$PM/deadlink" "$HOP_FIXTURE"
   )
 done
 
