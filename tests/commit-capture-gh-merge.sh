@@ -143,7 +143,7 @@ PY
 # this exact payload; seed one whose root matches the stub's toplevel and whose
 # sha is the stub's HEAD, because a gh pr merge leaves the local tip unmoved.
 seed_snapshot() {
-  local payload="$1"
+  local payload="$1" snapshot_epoch="${2:-}"
   local key
   key="$(
     . "${ROOT_DIR}/scripts/lib/commit-capture-parse.sh"
@@ -152,19 +152,30 @@ seed_snapshot() {
   rm -rf "${STATE_HOME:?}/claude-obsidian"
   : > "$TRACE_FILE"
   mkdir -p "${STATE_HOME}/claude-obsidian/pre-commit-head"
-  printf 'sha=%s\nroot=%s\nintent=\n' "$LOCAL_HEAD" "$REPO_DIR" \
-    > "${STATE_HOME}/claude-obsidian/pre-commit-head/${key}"
+  local snapshot="${STATE_HOME}/claude-obsidian/pre-commit-head/${key}"
+  printf 'sha=%s\nroot=%s\nintent=\n' "$LOCAL_HEAD" "$REPO_DIR" > "$snapshot"
+  if [ "$snapshot_epoch" = symlink ]; then
+    mv "$snapshot" "$STATE_HOME/snapshot-source"
+    ln -s "$STATE_HOME/snapshot-source" "$snapshot"
+  elif [ -n "$snapshot_epoch" ]; then
+    python3 - "$snapshot" "$snapshot_epoch" <<'PYTHON'
+import os, sys
+timestamp = int(sys.argv[2])
+os.utime(sys.argv[1], (timestamp, timestamp))
+PYTHON
+  fi
 }
 
 run_hook() {
   local payload="$1"
-  seed_snapshot "$payload"
+  seed_snapshot "$payload" "${2:-}"
   printf '%s' "$payload" | PATH="${BIN_DIR}:$PATH" OBSIDIAN_LOCAL_MD="$CFG_FILE" \
     XDG_STATE_HOME="$STATE_HOME" bash "$SCRIPT" 2>/dev/null || true
 }
 
 processing_left() {
-  find "${STATE_HOME}/claude-obsidian/pre-commit-processing" -type f 2>/dev/null | grep -q .
+  find "${STATE_HOME}/claude-obsidian/pre-commit-processing" \
+    \( -type f -o -type l \) -print 2>/dev/null | grep -q .
 }
 
 terminal_has() {
@@ -340,6 +351,17 @@ case "$OUT" in
   *) fail "a short merge sha was not rejected"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 case "$OUT" in *hash=*) fail "a short merge sha produced a capture record" ;; esac
+processing_left || fail "a short merge sha discarded unresolved evidence"
+
+write_pr MERGED null mergeuser
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in *hash=*) fail "a missing merge sha produced a capture record" ;; esac
+processing_left || fail "a missing merge sha discarded unresolved evidence"
+
+write_pr MERGED "$MERGE_SHA" null
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in *hash=*) fail "a missing merger produced a capture record" ;; esac
+processing_left || fail "a missing merger discarded unresolved evidence"
 
 # --- 11. a merge older than this invocation is not a new merge ---------------
 # `gh pr merge 12` can fail with "already merged" after gh has already recorded
@@ -356,6 +378,63 @@ esac
 case "$OUT" in *hash=*) fail "an already-merged PR produced a capture record" ;; esac
 processing_left && fail "an old merge left unresolved capture evidence"
 terminal_has gh_merge_not_captured || fail "an old merge was not archived as a decided non-capture"
+
+# The timestamp boundary is relative to the actual snapshot, even for an old
+# snapshot. An offset timestamp is equivalent to its UTC instant.
+write_pr MERGED "$MERGE_SHA" mergeuser
+write_pr_merged_at "2000-01-01T05:30:00+05:30"
+OUT="$(run_hook "$MERGE_CMD" 946684805)"
+case "$OUT" in *"hash=$MERGE_SHA"*) : ;; *) fail "merge exactly five seconds earlier was rejected" ;; esac
+write_pr_merged_at "1999-12-31T23:59:59Z"
+OUT="$(run_hook "$MERGE_CMD" 946684805)"
+case "$OUT" in
+  *"mergedAt is earlier than this invocation"*) : ;;
+  *) fail "merge six seconds earlier was accepted or left undecided" ;;
+esac
+terminal_has gh_merge_not_captured || fail "merge six seconds earlier was not archived"
+
+# An incomplete, unzoned, invalid or future timestamp cannot settle capture.
+for merged_at in null malformed '2000-01-01' '2000-01-01T00:00:00' '2099-01-01T00:00:00Z'; do
+  write_pr MERGED "$MERGE_SHA" mergeuser
+  write_pr_merged_at "$merged_at"
+  OUT="$(run_hook "$MERGE_CMD" 946684805)"
+  case "$OUT" in *hash=*) fail "unusable mergedAt produced a capture ($merged_at)" ;; esac
+  processing_left || fail "unusable mergedAt discarded unresolved evidence ($merged_at)"
+  terminal_has gh_merge_not_captured && fail "unusable mergedAt created a terminal record ($merged_at)"
+done
+
+# A future or unusable snapshot mtime leaves the event unresolved.
+for snapshot_epoch in 4070908800 symlink; do
+  write_pr MERGED "$MERGE_SHA" mergeuser
+  OUT="$(run_hook "$MERGE_CMD" "$snapshot_epoch")"
+  case "$OUT" in *hash=*) fail "unusable snapshot mtime produced a capture ($snapshot_epoch)" ;; esac
+  processing_left || fail "unusable snapshot mtime discarded unresolved evidence ($snapshot_epoch)"
+  terminal_has gh_merge_not_captured && fail "unusable snapshot mtime created a terminal record"
+done
+
+printf '{' > "$PR_JSON_FILE"
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in *hash=*) fail "malformed PR JSON produced a capture" ;; esac
+processing_left || fail "malformed PR JSON discarded unresolved evidence"
+terminal_has gh_merge_not_captured && fail "malformed PR JSON created a terminal record"
+
+# Multiline title data is scrubbed for the record, without rewriting its fields.
+write_pr MERGED "$MERGE_SHA" mergeuser
+python3 - "$PR_JSON_FILE" <<'PYTHON'
+import json, sys
+path = sys.argv[1]
+with open(path) as stream:
+    data = json.load(stream)
+data["title"] = "Cleanup report\nSecond line\u2028Unicode separator"
+with open(path, "w") as stream:
+    json.dump(data, stream)
+PYTHON
+OUT="$(run_hook "$MERGE_CMD")"
+case "$OUT" in
+  *"hash=$MERGE_SHA"*"msg=PR #123 merged: Cleanup report"*"Second line"*"Unicode separator"*) : ;;
+  *) fail "multiline metadata lost the capture or its title" ;;
+esac
+terminal_has gh_merge_not_captured && fail "multiline metadata produced a terminal record"
 
 # --- 12. the file list is capped at 40 ----------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser "https://github.com/nhangen/claude-obsidian-plugin/pull/123" 45
