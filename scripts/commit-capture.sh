@@ -184,8 +184,11 @@ CC_GH_BRANCH=""
 CC_GH_NUM=""
 if [ "$CC_GH_PR_MERGE" = 1 ]; then
   CC_GH_MODE=1
-  GH_TMP="$(mktemp "${TMPDIR:-/tmp}/cc-gh-XXXXXX")"
-  trap 'rm -f "${GH_TMP:-}" "${GH_TMP:-}.sh" "${GH_TMP:-}.err"; cc_deliver' EXIT
+  if ! GH_TMP="$(mktemp "${TMPDIR:-/tmp}/cc-gh-XXXXXX")"; then
+    say "not captured — could not stage gh pr view output"
+    exit 0
+  fi
+  trap 'rm -f "$GH_TMP" "$GH_TMP.fields" "$GH_TMP.err"; cc_deliver' EXIT
   gh_reason() {
     local line
     line="$(head -n 1 "${GH_TMP}.err" 2>/dev/null | tr -d '\000-\037\177' | cut -c1-160)"
@@ -238,60 +241,119 @@ PY
   fi
   PR_JSON="$(cd "$REPO_DIR" 2>/dev/null && gh pr view ${CC_GH_PR_SEL:+"$CC_GH_PR_SEL"} \
     ${CC_GH_PR_REPO:+--repo "$CC_GH_PR_REPO"} \
-    --json number,state,mergeCommit,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
+    --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files 2>"${GH_TMP}.err")" || PR_JSON=""
   if [ -z "$PR_JSON" ] || ! printf '%s' "$PR_JSON" > "$GH_TMP"; then
     say "not captured — could not read PR state via gh for the gh pr merge path$(gh_reason)"
     exit 0
   fi
-  # The parse below is fail-closed: it writes the file only when gh's JSON
-  # carries the fields the capture needs, and shlex.quote keeps every gh-provided
-  # value (title included — the commit author does not control it here, but a PR
-  # title is still free text) a single shell token.
-  if ! python3 - "$GH_TMP" <<'PY' > "${GH_TMP}.sh"
-import json, shlex, sys
+  # The parser returns a decision by exit status and writes metadata as NUL-delimited data.
+  GH_PARSE_RC=0
+  python3 - "$GH_TMP" "$PROCESSING_FILE" > "$GH_TMP.fields" <<'PY' || GH_PARSE_RC=$?
+from datetime import datetime
+import json
+import os
+import re
+import stat
+import sys
+import time
+
 try:
-    data = json.load(open(sys.argv[1]))
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        data = json.load(stream)
 except (OSError, ValueError):
-    sys.exit(0)
+    sys.exit(1)
+
 def text(value):
     return value if isinstance(value, str) else ""
+
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+data = mapping(data)
 state = text(data.get("state"))
-sha = text((data.get("mergeCommit") or {}).get("oid"))
-who = text((data.get("mergedBy") or {}).get("login"))
+sha = text(mapping(data.get("mergeCommit")).get("oid"))
+who = text(mapping(data.get("mergedBy")).get("login"))
 url = text(data.get("url"))
 title = text(data.get("title"))
 branch = text(data.get("baseRefName"))
 number = data.get("number")
-files = [text(f.get("name")) for f in (data.get("files") or [])]
+if type(number) is not int or number <= 0 or "/pull/" not in url or not branch:
+    sys.exit(2)
+if state not in ("OPEN", "CLOSED", "MERGED"):
+    sys.exit(2)
+raw_files = data.get("files")
+files = [text(mapping(f).get("name")) for f in raw_files] if isinstance(raw_files, list) else []
 files = [f for f in files if f][:40]
-if not isinstance(number, int) or number <= 0:
-    sys.exit(0)
-if "/pull/" not in url or not branch:
-    sys.exit(0)
-lines = [
-    f"CC_GH_NUM={shlex.quote(str(number))}",
-    f"CC_GH_SHA={shlex.quote(sha)}",
-    f"CC_GH_MSG={shlex.quote(f'PR #{number} merged: {title}' if title else f'PR #{number} merged')}",
-    f"CC_GH_FILES={shlex.quote(','.join(files))}",
-    f"CC_GH_BRANCH={shlex.quote(branch)}",
-    f"CC_GH_URL={shlex.quote(url)}",
-    f"CC_GH_STATE={shlex.quote(state)}",
-    f"CC_GH_MERGED_BY={shlex.quote(who)}",
-]
-print("\n".join(lines))
+fields = (str(number), sha, f"PR #{number} merged: {title}" if title else f"PR #{number} merged",
+          ",".join(files), branch, url, state, who)
+if any("\0" in field for field in fields):
+    sys.exit(2)
+
+decision = 0
+if state == "MERGED" and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+    decision = 6
+elif state == "MERGED":
+    now = time.time()
+    skew = 5
+    try:
+        snapshot = os.stat(sys.argv[2], follow_symlinks=False)
+    except OSError:
+        sys.exit(4)
+    if not stat.S_ISREG(snapshot.st_mode) or not 0 < snapshot.st_mtime <= now + skew:
+        sys.exit(4)
+    merged_at = text(data.get("mergedAt"))
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+                        r"(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", merged_at):
+        sys.exit(5)
+    try:
+        merged_epoch = datetime.fromisoformat(merged_at.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
+        sys.exit(5)
+    if merged_epoch > now + skew:
+        sys.exit(5)
+    if merged_epoch < snapshot.st_mtime - skew:
+        decision = 3
+
+try:
+    sys.stdout.buffer.write(("\0".join(fields) + "\0").encode("utf-8"))
+    sys.stdout.buffer.flush()
+except (OSError, UnicodeError):
+    sys.exit(1)
+sys.exit(decision)
 PY
-  then
-    say "not captured — could not parse gh pr view output"
+  case "$GH_PARSE_RC" in
+    0|3|6) ;;
+    2) say "not captured — gh pr view returned no usable PR data"; exit 0 ;;
+    4) say "not captured — cannot establish mergedAt against this invocation: unusable PreToolUse snapshot timestamp"; exit 0 ;;
+    5) say "not captured — gh pr view returned an unusable mergedAt timestamp"; exit 0 ;;
+    *) say "not captured — could not parse gh pr view output"; exit 0 ;;
+  esac
+  if ! {
+    IFS= read -r -d '' CC_GH_NUM &&
+    IFS= read -r -d '' CC_GH_SHA &&
+    IFS= read -r -d '' CC_GH_MSG &&
+    IFS= read -r -d '' CC_GH_FILES &&
+    IFS= read -r -d '' CC_GH_BRANCH &&
+    IFS= read -r -d '' CC_GH_URL &&
+    IFS= read -r -d '' CC_GH_STATE &&
+    IFS= read -r -d '' CC_GH_MERGED_BY
+  } < "$GH_TMP.fields"; then
+    say "not captured — could not read parsed gh pr view metadata"
     exit 0
   fi
-  if [ ! -s "${GH_TMP}.sh" ]; then
-    say "not captured — gh pr view returned no usable PR data"
+  if [ "$GH_PARSE_RC" -eq 3 ]; then
+    gh_decided_skip "not captured — PR #${CC_GH_NUM}: mergedAt is earlier than this invocation"
+  fi
+  if [ "$CC_GH_STATE" != "MERGED" ]; then
+    gh_decided_skip "not captured — PR #${CC_GH_NUM}: merge not landed yet (state: ${CC_GH_STATE})"
+  fi
+  if [ "$GH_PARSE_RC" -eq 6 ]; then
+    say "not captured — PR #${CC_GH_NUM}: gh returned a malformed merge sha"
     exit 0
   fi
-  # shellcheck disable=SC1090
-  . "${GH_TMP}.sh"
-  if [ "$CC_GH_STATE" != "MERGED" ] || [ -z "$CC_GH_SHA" ]; then
-    gh_decided_skip "not captured — PR #${CC_GH_NUM}: merge not landed yet (state: ${CC_GH_STATE:-unknown})"
+  if [ -z "$CC_GH_MERGED_BY" ]; then
+    say "not captured — could not attribute PR #${CC_GH_NUM}: gh pr view returned no merger"
+    exit 0
   fi
   GH_USER="$(cd "$REPO_DIR" 2>/dev/null && gh api user --jq .login 2>"${GH_TMP}.err")" || GH_USER=""
   if [ -z "$GH_USER" ]; then
@@ -725,12 +787,7 @@ for SHA_ONE in $SHAS; do
   # would skip it and silently drop the capture. gh already verified the sha
   # via its JSON (a 40/64-char oid), so shape is the gate there.
   if [ -n "$CC_GH_MODE" ]; then
-    if [[ "$SHA_ONE" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]; then
-      ONE_HASH="$SHA_ONE"
-    else
-      say "not captured — PR #${CC_GH_NUM}: gh returned a malformed merge sha"
-      continue
-    fi
+    ONE_HASH="$SHA_ONE"
     ONE_MSG="$CC_GH_MSG"
     ONE_FILES="$(scrub_field "$CC_GH_FILES")"
   else
