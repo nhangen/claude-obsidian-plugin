@@ -1014,6 +1014,56 @@ case "$POST_OUT" in
   *) fail "a rebase operation was not captured"$'\n'"got: ${POST_OUT:-<empty>}"$'\n'"stderr: $POST_ERR" ;;
 esac
 
+# The hook's pending target must match the keeper's canonical destination.
+for ROUTE in altamira2 local unqualified; do
+  reset_state
+  ORG="$ROUTE"
+  ALIAS_REPO="$WORK/$ROUTE/mtf-builder"
+  mkrepo "$ALIAS_REPO" "https://gitlab.com/altamira2/mtf-builder.git"
+  case "$ROUTE" in
+    local) git -C "$ALIAS_REPO" remote remove origin ;;
+    unqualified)
+      git -C "$ALIAS_REPO" remote set-url origin "https://gitlab.com/altamira2_mtf-builder.git"
+      ORG=local
+      ;;
+  esac
+  commit_in "$ALIAS_REPO" "seed canonical capture"
+  P="$(payload 'git commit -q -m canonical' "$ALIAS_REPO" "canonical-$ROUTE")"
+  run_pre "$P"
+  commit_in "$ALIAS_REPO" "canonical capture"
+  run_post_verbose "$P"
+  case "$POST_OUT" in
+    *"org_repo=$ORG/mtf-builder |"*) : ;;
+    *) fail "expected capture metadata for $ORG/mtf-builder: $POST_ERR" ;;
+  esac
+
+  CAPTURE_DATE="$(printf '%s' "$POST_OUT" | sed -n 's/.* | date=\([0-9-]*\) | time=.*/\1/p')"
+  [ -n "$CAPTURE_DATE" ] || fail "capture date missing for $ORG/mtf-builder"
+  CAPTURE_HASH="$(git -C "$ALIAS_REPO" rev-parse HEAD)"
+  TARGET="Projects/Development/$ORG/mtf-builder/$CAPTURE_DATE.md"
+  PENDING=("$STATE_HOME/claude-obsidian/capture-ownership/pending-commits/"*.json)
+  [ "${#PENDING[@]}" -eq 1 ] && [ -f "${PENDING[0]}" ] || fail "expected one pending capture for $ORG/mtf-builder"
+  python3 - "${PENDING[0]}" "$CAPTURE_HASH" "$TARGET" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+record = json.loads(Path(sys.argv[1]).read_text())
+assert record["hash"] == sys.argv[2], record
+assert record["target"] == sys.argv[3], (record["target"], sys.argv[3])
+PYTHON
+
+  mkdir -p "$WORK/vault"
+  printf 'Capture context\n' > "$WORK/capture-body"
+  XDG_STATE_HOME="$STATE_HOME" bash "$ROOT_DIR/scripts/keeper" append \
+    --vault "$WORK/vault" --target "$TARGET" --body-file "$WORK/capture-body" \
+    --section "## 12:00 $CAPTURE_HASH" --skip-if-hash "$CAPTURE_HASH" >/dev/null
+  [ ! -e "${PENDING[0]}" ] || fail "keeper left the canonical capture pending for $ORG/mtf-builder"
+  [ -f "$STATE_HOME/claude-obsidian/capture-ownership/acknowledged-commits/${PENDING[0]##*/}" ] \
+    || fail "keeper did not archive the matching capture for $ORG/mtf-builder"
+  grep -qF "$CAPTURE_HASH" "$WORK/vault/$TARGET" || fail "keeper did not write the expected commit heading"
+done
+
 # --- wiring: both halves are registered on Bash ------------------------------
 # The pair is one mechanism. Shipping the post-hook without the pre-hook turns
 # every capture into a stderr diagnostic.

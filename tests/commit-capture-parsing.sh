@@ -266,11 +266,11 @@ esac
 # message and org_repo, and would have filed the note under someoneelse/DECOY.
 mkdir -p "$WORK/decoyhome"
 mkrepo "$WORK/decoyhome/nested" "git@github.com:someoneelse/DECOY.git" "DECOY COMMIT"
-mkrepo "$REAL/nested" "https://gitlab.com/altamira2/nested.git" "real nested commit"
+mkrepo "$REAL/nested" "https://gitlab.com/example-org/nested.git" "real nested commit"
 OUT="$(run_from "$WORK/decoyhome" "$(payload 'cd nested && git commit -q -m x' "$REAL")")"
 case "$OUT" in
   *"org_repo=someoneelse/DECOY"*) fail "relative cd resolved against the hook's cwd and captured the wrong repository"$'\n'"got: $OUT" ;;
-  *"org_repo=altamira2/nested"*) : ;;
+  *"org_repo=example-org/nested"*) : ;;
   *) fail "relative cd did not resolve against the payload cwd"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 

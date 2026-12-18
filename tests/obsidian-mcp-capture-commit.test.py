@@ -316,6 +316,33 @@ class CaptureCommitTest(unittest.TestCase):
         self.assertIn('Branch: "codex/939-mcp-capture"', call["content"])
         self.assertIn("Implemented the bounded capture consumer.", call["content"])
 
+    def test_former_repository_overrides_use_canonical_targets(self):
+        renamed = self.repo.with_name("mtf-builder")
+        self.repo.rename(renamed)
+        self.repo = renamed
+        self.git("remote", "set-url", "origin", "git@gitlab.com:altamira2/mtf-builder.git")
+
+        for index, owner in enumerate(("altamira2", "local"), start=1):
+            with self.subTest(owner=owner):
+                if owner == "local":
+                    self.git("remote", "remove", "origin")
+                expected = f"Projects/Development/{owner}/mtf-builder/2026-10-09.md"
+                result = self.run_capture(self.event())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    json.loads(result.stdout), {"status": "committed", "path": expected}
+                )
+                records = self.call_records()
+                self.assertEqual(len(records), index)
+                self.assertEqual(records[-1]["target_path"], expected)
+
+    def test_unqualified_former_alias_is_not_a_repository_identity(self):
+        self.git(
+            "remote", "set-url", "origin", "https://gitlab.com/altamira2_mtf-builder.git"
+        )
+        self.assert_error(self.run_capture(self.event()), "EVENT_REJECTED")
+        self.assertFalse(self.started.exists())
+
     def test_exact_replay_skip_is_reported_separately(self):
         result = self.run_capture(self.event(), scenario="skipped")
         self.assertEqual(result.returncode, 0, result.stderr)
