@@ -559,11 +559,14 @@ vault_path: $DV
 keeper_host_priority: ml-1
 keeper_interval_secs: 900
 ---
+
+Example, do not copy:
+frontmatter_required: nonexistent_key
 EOF
 OBSIDIAN_LOCAL_MD="$DCFG" VAULTKEEPER_HOST="ml-1" \
   bash "${ROOT_DIR}/scripts/vaultkeeper-tick.sh" >/dev/null 2>&1
 if grep -q 'onlytags.md' "$DV/Librarian.md"; then
-  fail "onlytags.md was reported as a gap when required keys defaulted to tags"
+  fail "a body example supplied frontmatter_required in place of the tags default"
 fi
 if ! grep -q 'onlytype.md' "$DV/Librarian.md"; then
   fail "onlytype.md was not reported as a gap when required keys defaulted to tags"
@@ -586,10 +589,6 @@ frontmatter_required: "tags type"
 keeper_host_priority: ml-1 mbp
 keeper_interval_secs: 900  # fifteen minutes
 ---
-
-Example, do not copy:
-vault_path: $TMP/decoy-vault
-frontmatter_required: nonexistent_key
 EOF
 QOUT="$TMP/quoted.out"
 set +e
@@ -613,13 +612,6 @@ grep -q 'gap.md' "$QV/Librarian.md" \
   || fail "the quoted frontmatter_required did not surface the gap; got: $(cat "$QV/Librarian.md")"
 if grep -q 'clean.md' "$QV/Librarian.md"; then
   fail "a quoted frontmatter_required turned into a bogus required key and flagged a clean note"
-fi
-# The body example must not answer. Both decoy keys sit BELOW the real ones, so a
-# reader with no frontmatter bound still wins on file order here — this arm pins
-# that the decoys are inert by construction, which is what lets the arms above
-# fail if the bound is ever removed.
-if grep -q 'nonexistent_key' "$QV/Librarian.md"; then
-  fail "a body example overrode the frontmatter settings"
 fi
 
 # A non-numeric interval is a config error, not an arithmetic abort. `set -e` plus
