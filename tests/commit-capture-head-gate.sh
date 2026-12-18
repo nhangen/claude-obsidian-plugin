@@ -825,14 +825,8 @@ INODE_AFTER="$(ls -i "$KEY_FILE" | awk '{print $1}')"
 # hook records /private/var/... where $REPO says /var/....
 REPO_TOP="$(git -C "$REPO" rev-parse --show-toplevel)"
 grep -q "^root=${REPO_TOP}\$" "$KEY_FILE" || fail "the replaced snapshot does not describe this repo"$'\n'"$(cat "$KEY_FILE")"
-# The temp file is an implementation detail and must not survive as a snapshot.
-#
-# The listing is captured before it is examined, not piped into a matcher:
-# `ls -A "$SNAP_DIR" | grep -qv ...` lets grep -q exit at its first non-match and
-# SIGPIPE ls mid-write. Under `set -euo pipefail` that is a poisoned pipeline
-# status (#286) — the same shape scripts/keeper-core:363 and
-# scripts/lib/keeper-bootstrap.sh:199 already refuse to use. A consumer that stops
-# early must never be able to decide what the suite sees.
+# An early grep -qv match can give ls SIGPIPE. With pipefail, the conditional
+# then skips the failure even though grep found an extra file.
 SNAP_ENTRIES="$(ls -A "$SNAP_DIR")"
 SNAP_EXTRA=0
 SNAP_KEY="$(basename "$KEY_FILE")"
