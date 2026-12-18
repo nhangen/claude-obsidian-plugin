@@ -367,4 +367,147 @@ grep -qF -- "Quarantine is empty" <<<"$OUT" && fail "failed read reported as emp
 
 rm -rf "$READ_Q"
 
+# A real unwritable quarantine directory must preserve the copy and allow a deduplicated retry.
+(
+  vault="$TMP/readonly-quarantine"; q_dir="$vault/.vaultkeeper-quarantine"
+  mkdir -p "$q_dir"
+  q_name="1700000040-Pending.sync-conflict-readonly.md"
+  printf -- '- [ ] existing task\n' > "$vault/Pending.md"
+  awk 'BEGIN { for (i = 1; i <= 10000; i++) print "- [ ] fixture task " i }' >> "$vault/Pending.md"
+  printf -- '- [x] existing task\n- [ ] retry task' > "$q_dir/$q_name"
+  cp "$q_dir/$q_name" "$vault/before-copy"
+  if ! chmod 500 "$q_dir" || [ -w "$q_dir" ]; then
+    printf 'SKIP: cannot enforce an unwritable quarantine directory for this user/filesystem\n'
+    exit 0
+  fi
+  rc=0
+  out="$("$SCRIPT" merge "$q_name" --vault "$vault" 2>&1)" || rc=$?
+  chmod 700 "$q_dir"
+  [ "$rc" -ne 0 ] || fail "unwritable quarantine reported success: $out"
+  grep -qF 'could not be cleared' <<<"$out" || fail "unwritable quarantine was not diagnosed"
+  cmp -s "$q_dir/$q_name" "$vault/before-copy" || fail "failed cleanup changed or removed the copy"
+  grep -qxF -- '- [ ] retry task' "$vault/Pending.md" || fail "merge did not land before failed cleanup"
+  "$SCRIPT" merge "$q_name" --vault "$vault" >/dev/null || fail "retry after restoring directory permissions failed"
+  [ "$(grep -cF 'existing task' "$vault/Pending.md")" -eq 1 ] || fail "retry duplicated an existing task"
+  [ "$(grep -cFx -- '- [ ] retry task' "$vault/Pending.md")" -eq 1 ] || fail "retry duplicated a task from the old copy"
+  [ ! -e "$q_dir/$q_name" ] || fail "successful retry did not clear the Pending copy"
+)
+
+# A failed Pending read must keep the original even if the containing directory is writable.
+(
+  vault="$TMP/pending-read"; q_dir="$vault/.vaultkeeper-quarantine"
+  mkdir -p "$q_dir"
+  q_name="1700000040-Pending.sync-conflict-read.md"
+  q_file="$q_dir/$q_name"
+  printf -- '- [ ] original\n' > "$vault/Pending.md"
+  printf -- '- [ ] first input\n- [ ] final unterminated' > "$q_file"
+  cp "$vault/Pending.md" "$vault/before-pending"
+  cp "$q_file" "$vault/before-copy"
+  chmod 000 "$q_file"
+  if [ ! -r "$q_file" ]; then
+    rc=0
+    out="$("$SCRIPT" merge "$q_name" --vault "$vault" 2>&1)" || rc=$?
+    chmod 600 "$q_file" 2>/dev/null || :
+    [ "$rc" -ne 0 ] || fail "unreadable Pending copy reported success: $out"
+    cmp -s "$q_file" "$vault/before-copy" || fail "unreadable Pending copy was changed or removed"
+    cmp -s "$vault/Pending.md" "$vault/before-pending" || fail "unreadable Pending copy changed Pending.md"
+    [ -z "$(find "$vault" -maxdepth 1 -name '.Pending-*' -print)" ] || fail "failed read left staged Pending output"
+  else
+    chmod 600 "$q_file"
+  fi
+
+  bin="$TMP/partial-read-bin"; mkdir -p "$bin"
+  cat > "$bin/cat" <<'STUB'
+#!/bin/sh
+if [ "${1##*/}" = "$PENDING_READ_FAIL" ]; then
+  printf '%s\n' '- [ ] partial output'
+  exit 1
+fi
+exec /bin/cat "$@"
+STUB
+  chmod +x "$bin/cat"
+  rc=0
+  out="$(PENDING_READ_FAIL="$q_name" PATH="$bin:$PATH" "$SCRIPT" merge "$q_name" --vault "$vault" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "partial Pending read reported success: $out"
+  grep -qF 'quarantine copy kept' <<<"$out" || fail "partial Pending read was not diagnosed"
+  cmp -s "$q_file" "$vault/before-copy" || fail "partial Pending read changed or removed the copy"
+  cmp -s "$vault/Pending.md" "$vault/before-pending" || fail "partial Pending read published output"
+  [ -z "$(find "$vault" -maxdepth 1 -name '.Pending-*' -print)" ] || fail "partial read left staged Pending output"
+  "$SCRIPT" merge "$q_name" --vault "$vault" >/dev/null || fail "retry after a read failure failed"
+  [ "$(grep -cFx -- '- [ ] first input' "$vault/Pending.md")" -eq 1 ] || fail "retry lost or duplicated the first task"
+  [ "$(grep -cFx -- '- [ ] final unterminated' "$vault/Pending.md")" -eq 1 ] || fail "retry lost or duplicated the final task"
+  [ ! -e "$q_file" ] || fail "successful retry did not clear the Pending copy"
+)
+
+# Bash cannot carry NUL bytes in task text. Reject that copy before a merge can alter it.
+(
+  vault="$TMP/pending-nul"; q_dir="$vault/.vaultkeeper-quarantine"
+  mkdir -p "$q_dir"
+  q_name="1700000042-Pending.sync-conflict-nul.md"
+  q_file="$q_dir/$q_name"
+  printf -- '- [ ] original\n' > "$vault/Pending.md"
+  printf -- '- [ ] valid first task\n- [ ] before\000after\n' > "$q_file"
+  cp "$vault/Pending.md" "$vault/before-pending"
+  cp "$q_file" "$vault/before-copy"
+  rc=0
+  out="$("$SCRIPT" merge "$q_name" --vault "$vault" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "Pending input containing NUL reported success: $out"
+  grep -qF 'NUL' <<<"$out" || fail "NUL input was not diagnosed"
+  cmp -s "$q_file" "$vault/before-copy" || fail "NUL input was changed or removed"
+  cmp -s "$vault/Pending.md" "$vault/before-pending" || fail "partial NUL input reached Pending.md"
+  [ -z "$(find "$vault" -maxdepth 1 -name '.Pending-*' -print)" ] || fail "NUL input leaked staged files"
+)
+
+# Check each list failure independently so an error on one command cannot cover for another.
+for problem in stage diagnostics find-status cleanup size; do (
+  vault="$TMP/list-$problem"; q_dir="$vault/.vaultkeeper-quarantine"
+  bin="$vault/bin"; work="$vault/tmp"
+  mkdir -p "$q_dir" "$bin" "$work"
+  printf 'list fixture\n' > "$q_dir/1700000041-Example.sync-conflict.md"
+  cat > "$bin/mktemp" <<'STUB'
+#!/bin/sh
+[ "$LIST_PROBLEM" != stage ] || exit 1
+exec /usr/bin/mktemp "$@"
+STUB
+  cat > "$bin/find" <<'STUB'
+#!/bin/sh
+case "$LIST_PROBLEM" in
+  diagnostics) printf '%s\n' 'find: diagnostic fixture' >&2; exit 0 ;;
+  find-status) exit 1 ;;
+esac
+exec /usr/bin/find "$@"
+STUB
+  cat > "$bin/cat" <<'STUB'
+#!/bin/sh
+[ "$LIST_PROBLEM" != diagnostics ] || exit 1
+exec /bin/cat "$@"
+STUB
+  cat > "$bin/rm" <<'STUB'
+#!/bin/sh
+[ "$LIST_PROBLEM" != cleanup ] || exit 1
+exec /bin/rm "$@"
+STUB
+  cat > "$bin/wc" <<'STUB'
+#!/bin/sh
+[ "$LIST_PROBLEM" != size ] || exit 1
+exec /usr/bin/wc "$@"
+STUB
+  chmod +x "$bin/"*
+  rc=0
+  out="$(LIST_PROBLEM="$problem" TMPDIR="$work" PATH="$bin:$PATH" "$SCRIPT" list --vault "$vault" 2>&1)" || rc=$?
+  [ "$rc" -ne 0 ] || fail "$problem failure reported a successful list: $out"
+  ! grep -qF 'Quarantine is empty' <<<"$out" || fail "$problem failure reported an empty list"
+  case "$problem" in
+    stage) expected='could not stage quarantine diagnostics' ;;
+    diagnostics) expected='could not read quarantine diagnostics' ;;
+    find-status) expected='could not read quarantine directory' ;;
+    cleanup) expected='could not remove quarantine diagnostics' ;;
+    size) expected='could not read size' ;;
+  esac
+  grep -qF "$expected" <<<"$out" || fail "$problem failure was not diagnosed: $out"
+  if [ "$problem" != cleanup ]; then
+    [ -z "$(find "$work" -type f -print)" ] || fail "$problem failure leaked staged diagnostics"
+  fi
+); done
+
 echo "PASS: vaultkeeper-resolve-quarantine"
