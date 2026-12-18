@@ -2874,6 +2874,34 @@ class AddCommitTests(unittest.TestCase):
         self.owner_record(excluded_projects=[str(typed)])
         self.assert_never_ran(self.add(private), "excluded")
 
+    def test_add_commit_withholds_an_exclusion_with_a_case_aliased_ancestor(self):
+        outer = self.repository("Outer")
+        typed = self.case / "outer"
+        if not (typed.exists() and typed.samefile(outer)):
+            self.skipTest("needs a case-insensitive filesystem")
+        vendor = outer / "vendor"
+        vendor.mkdir()
+        (vendor / "tracked.txt").write_text("fixture\n")
+        self.git(outer, "add", "vendor/tracked.txt")
+        self.git(outer, "commit", "-qm", "track vendor fixture")
+        self.owner_record(excluded_projects=[str(typed / "vendor")])
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                self.assert_never_ran(
+                    self.add(outer, owner=owner), "excluded but sits inside"
+                )
+
+    def test_add_commit_requires_updating_the_exclusion_after_moving_the_folder(self):
+        outer = self.repository("outer")
+        excluded = outer / "vendor"
+        excluded.mkdir()
+        moved = self.case / "vendor"
+        self.owner_record(excluded_projects=[str(excluded)])
+        excluded.rename(moved)
+        self.assert_never_ran(self.add(outer), "update or remove the configured exclusion")
+        self.owner_record(excluded_projects=[str(moved)])
+        self.assert_reached_client(self.add(outer))
+
     def test_add_commit_ignores_git_variables_when_checking_exclusions(self):
         private = self.repository("Private")
         allowed = self.repository("allowed")

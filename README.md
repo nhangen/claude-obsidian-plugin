@@ -201,7 +201,8 @@ also refuses a repository inside a folder excluded with `--exclude-project`,
 including a linked worktree outside that folder whose git directory is inside it.
 The reverse is refused too: if an excluded folder sits *inside* the repository,
 the whole commit record is withheld, because the excluded paths would otherwise
-travel with it. Move the folder out or drop the exclusion to capture again.
+travel with it. Update or remove the configured exclusion to capture again. If
+you move the folder, update the exclusion to its new location.
 The client checks that a lock descriptor is open, which stops accidental direct
 calls; it isn't a security boundary against the agent. The command needs a client
 release that has `add-commit`, and hook guidance offers it only with such a

@@ -1344,8 +1344,28 @@ def repository_environment():
     return {k: v for k, v in os.environ.items() if k not in redirects}
 
 
+def repository_contains(root, path):
+    if path.is_relative_to(root):
+        return True
+    try:
+        identity = root.stat()
+        for node in (path, *path.parents):
+            try:
+                if os.path.samestat(node.stat(), identity):
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        raise OwnershipError(
+            "cannot compare --repo with an excluded folder; nothing captured"
+        ) from error
+    return False
+
+
 def check_excluded_repository(current, repo):
-    """Refuse a repository that is, or shares its git directory with, an excluded one."""
+    """Refuse a repository that overlaps a configured exclusion."""
     exclusions = [excluded_path(e) for e in current.get("excluded_projects", [])]
     if not exclusions:
         return
@@ -1380,43 +1400,21 @@ def check_excluded_repository(current, repo):
         raise OwnershipError(
             ": ".join(["repository identity unavailable; nothing captured", *detail])
         )
-    # A linked worktree can sit outside the excluded folder; its git directory
-    # cannot.
-    for line in lines:
-        location = canonical_path(line)
+    locations = [canonical_path(line) for line in lines]
+    for location in locations:
         for excluded in exclusions:
-            try:
-                # Nothing git reports can sit inside a folder that is gone.
-                matched = excluded.exists() and any(
-                    node.exists() and os.path.samefile(node, excluded)
-                    for node in (location, *location.parents)
-                )
-            except OSError as error:
-                raise OwnershipError(
-                    "cannot compare --repo with an excluded folder; nothing captured"
-                ) from error
-            if matched:
+            if repository_contains(excluded, location):
                 raise CaptureUnavailable(
                     "Obsidian capture excluded for this repository; nothing captured"
                 )
-    # The other direction. An exclusion that sits inside this repository used
-    # to be ignored entirely: the repository was recorded and the excluded
-    # folder's paths travelled with it into the vault. That is the leak. If the
-    # operator excluded a path inside a repository, the contents of that path
-    # are not to be captured, and the commit record that would carry them is
-    # withheld rather than quietly narrowed -- a partial record is not a
-    # capture the operator asked for.
-    for line in lines:
-        root = canonical_path(line)
+    for location in locations:
         for excluded in exclusions:
-            if excluded == root or not excluded.is_relative_to(root):
-                continue
-            raise CaptureUnavailable(
-                "Obsidian capture withheld: "
-                + str(excluded)
-                + " is excluded but sits inside this repository; move it out or "
-                "remove the exclusion, nothing captured"
-            )
+            if repository_contains(location, excluded):
+                raise CaptureUnavailable(
+                    "Obsidian capture withheld: the configured folder is excluded but "
+                    "sits inside this repository; update or remove the configured "
+                    "exclusion to resume capture, nothing captured"
+                )
 
 
 def setup_profile(home):
