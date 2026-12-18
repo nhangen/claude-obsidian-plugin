@@ -39,6 +39,16 @@ jobs:
           cache: npm
           cache-dependency-path: packages/mcp-server/package-lock.json
 
+      - name: Build the public capture runtime fixture
+        # The pinned public packer bundles dist/stdio.mjs into every release, and
+        # dist/ is gitignored upstream, so a bare checkout cannot be packed. Build
+        # it so the suites exercise the runtime they ship against (#296).
+        working-directory: .test-deps/obsidian-mcp
+        run: |
+          npm ci
+          npm run build
+          test -s dist/stdio.mjs
+
       - name: Set expected origin for MCP tests
         run: git remote set-url origin https://github.com/nhangen/claude-obsidian-plugin
 
