@@ -17,7 +17,7 @@ _km_inbox_refuse() {
 # alert publication is unlocked, so a swap after the check is a residual window.
 # Resolving onto a different directory that is still inside the vault is also
 # refused; fail closed is cheap here and keeps every write on the named path.
-_km_inbox_guarded() {
+_km_destination_resolves_under_vault() {
   local canonical="$1" inbox="$2" leaf leaf_parent
   [ ! -L "$inbox" ] || return 1
   leaf_parent="$(dirname "$inbox")"
@@ -34,46 +34,130 @@ _km_alerts_guarded() {
   [ "$resolved" = "$canonical/CEO/alerts" ] || return 1
 }
 
-# Two ticks can both see the line missing and both append it, so the check is
-# repeated under the keeper lock (#190). Returns 2 when the append itself fails, which
-# keeper_with_lock passes through, and 3 when the destination fails the guard under
-# the lock; its own 1 means the lock was never taken.
-_km_inbox_escalate_locked() {
+# An empty pattern selects exact task matching for replay.
+_km_append_task_under_lock() {
   local canonical="$1" inbox="$2" pattern="$3" item="$4"
-  # Re-guard under the lock: the pre-lock check crosses the acquire-wait window.
-  _km_inbox_guarded "$canonical" "$inbox" || return 3
-  grep -qE "$pattern" "$inbox" 2>/dev/null && return 0
+  _km_destination_resolves_under_vault "$canonical" "$inbox" || return 3
+  if [ -n "$pattern" ]; then
+    grep -qE -- "$pattern" "$inbox" 2>/dev/null && return 0
+  else
+    grep -qFx -- "$item" "$inbox" 2>/dev/null && return 0
+  fi
   printf '\n%s\n' "$item" >> "$inbox" || return 2
 }
 
-# Without the lock the task is still appended: a duplicate line beats a dropped one.
-# Returns 3 when the destination is refused and 1 when the append itself fails, so the
-# tick withholds state only for a refusal.
+# Returns 1 for an append failure, 2 for a durable deferral, 3 for a refused
+# destination, and 4 when the inbox lock is unavailable and parking fails.
 _km_inbox_escalate() {
-  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc
-  if ! _km_inbox_guarded "$canonical" "$inbox"; then
+  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc=0
+  local KEEPER_LOCK_UNAVAILABLE=0
+  if ! _km_destination_resolves_under_vault "$canonical" "$inbox"; then
     _km_inbox_refuse "$inbox"
     return 3
   fi
-  grep -qE "$pattern" "$inbox" 2>/dev/null && return 0
-  if keeper_with_lock "$canonical" _km_inbox_escalate_locked "$canonical" "$inbox" "$pattern" "$item"; then
-    return 0
-  else
-    rc=$?
+  keeper_with_lock "$canonical" _km_append_task_under_lock \
+    "$canonical" "$inbox" "$pattern" "$item" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) _km_inbox_refuse "$inbox"; return 3 ;;
+  esac
+  [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ] || return 1
+  if ! _km_inbox_pending_add "$canonical" "$item"; then
+    printf 'vaultkeeper: inbox lock unavailable; could not park escalation to %s\n' "$inbox" >&2
+    return 4
   fi
-  # 3: the leaf or a parent escaped after the pre-lock guard; re-appending through
-  # the unlocked fallback would follow exactly the symlink the guard caught.
-  if [ "$rc" -eq 3 ]; then
-    _km_inbox_refuse "$inbox"
-    return 3
+  printf 'vaultkeeper: inbox lock unavailable; deferring escalation to %s\n' "$inbox" >&2
+  return 2
+}
+
+# Hash the canonical vault on both paths so alternate spellings share a queue.
+_km_pending_file() { printf '%s/pending-escalations.txt' "$1"; }
+
+_km_pending_file_readable() {
+  local file="$1"
+  if [ -L "$file" ] || { [ -e "$file" ] && { [ ! -f "$file" ] || [ ! -r "$file" ]; }; }; then
+    printf 'vaultkeeper: pending-escalation queue is not a readable file: %s\n' "$file" >&2
+    return 1
   fi
-  [ "$rc" -eq 2 ] && return 1
-  if ! _km_inbox_guarded "$canonical" "$inbox"; then
-    _km_inbox_refuse "$inbox"
-    return 3
+}
+
+_km_inbox_pending_add() {
+  local canonical="$1" item="$2" dir file
+  dir="$(keeper_cache_dir "$canonical")" && [ -n "${dir##*/}" ] || return 1
+  file="$(_km_pending_file "$dir")" || return 1
+  mkdir -p "$dir" || return 1
+  keeper_with_lock "$file" _km_pending_add_locked "$file" "$item"
+}
+
+_km_pending_add_locked() {
+  local file="$1" item="$2" contents="" tmp
+  _km_pending_file_readable "$file" || return 1
+  if [ -f "$file" ]; then
+    contents="$(cat "$file" && printf '.')" || return 1
+    [[ "$contents" == *. ]] || return 1
+    contents="${contents%.}"
+    contents="${contents%$'\n'}"
+    grep -qFx -- "$item" <<<"$contents" && return 0
   fi
-  printf 'vaultkeeper: inbox lock unavailable; appending to %s without it\n' "$inbox" >&2
-  printf '\n%s\n' "$item" >> "$inbox"
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  if ! printf '%s%s\n' "${contents:+$contents$'\n'}" "$item" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  keeper_swap_or_clean "$tmp" "$file"
+}
+
+# Acquire the vault lock before the queue lock. Enqueue only takes the queue lock
+# after the attempt to acquire the vault lock has returned.
+_km_inbox_pending_replay() {
+  local canonical="$1" file="$2" rc=0
+  local KEEPER_LOCK_UNAVAILABLE=0
+  _km_pending_file_readable "$file" || return 1
+  [ -f "$file" ] || return 0
+  keeper_with_lock "$canonical" _km_pending_replay_under_vault_lock "$canonical" "$file" || rc=$?
+  if [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ]; then
+    return 2
+  fi
+  [ "$rc" -ne 3 ] || _km_inbox_refuse "$canonical/CEO/inbox.md"
+  return "$rc"
+}
+
+_km_pending_replay_under_vault_lock() {
+  local file="$2" rc=0 KEEPER_LOCK_UNAVAILABLE=0
+  keeper_with_lock "$file" _km_pending_replay_locked "$@" || rc=$?
+  if [ "$KEEPER_LOCK_UNAVAILABLE" = 1 ]; then
+    return 2
+  fi
+  return "$rc"
+}
+
+_km_pending_replay_locked() {
+  local canonical="$1" file="$2" contents item rc
+  _km_pending_file_readable "$file" || return 1
+  [ -f "$file" ] || return 0
+  # Bash 3.2 may report success for an empty substitution after failing to open a pipe.
+  contents="$(cat "$file" && printf '.')" || return 1
+  [[ "$contents" == *. ]] || return 1
+  contents="${contents%.}"
+  # Retain the entire queue on error. A retry recognizes prior deliveries by
+  # exact text while holding the vault lock.
+  while [ -n "$contents" ]; do
+    item="${contents%%$'\n'*}"
+    if [ "$item" = "$contents" ]; then
+      contents=""
+    else
+      contents="${contents#*$'\n'}"
+    fi
+    [ -n "$item" ] || continue
+    if _km_append_task_under_lock "$canonical" "$canonical/CEO/inbox.md" "" "$item"; then
+      continue
+    else
+      rc=$?
+    fi
+    [ "$rc" -ne 3 ] || return 3
+    return 1
+  done
+  rm -f "$file"
 }
 
 _km_read_state_val() {
@@ -92,14 +176,42 @@ _km_iso8601() {
 # and is unaffected.
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
-  local cache_dir state_file now now_iso rc=0
+  local cache_dir state_file now now_iso rc=0 pending_file canonical="" refused_writes=0 pending=0 park_failed=0 erc
   cache_dir="$(keeper_cache_dir "$vault")" || {
     printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return 0; }
+  canonical="$(cd "$vault" 2>/dev/null && pwd -P)" || canonical=""
   mkdir -p "$cache_dir" || {
     printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return 0; }
   state_file="$cache_dir/monitor.state"
+  # Preserve the existing monitor.state key while replay and enqueue share the canonical key.
+  if [ -n "$canonical" ]; then
+    local pending_dir
+    if ! pending_dir="$(keeper_cache_dir "$canonical")" || [ -z "${pending_dir##*/}" ]; then
+      printf 'vaultkeeper: could not locate pending escalation queue\n' >&2
+      return 1
+    fi
+    pending_file="$(_km_pending_file "$pending_dir")" || return 1
+  else
+    pending_file=""
+  fi
   now="$(now_epoch)"
   now_iso="$(_km_iso8601)"
+
+  # Replay before checking metrics so a cleared trigger still delivers its queued task.
+  if [ -n "$pending_file" ]; then
+    _km_inbox_pending_replay "$canonical" "$pending_file" || {
+      erc=$?
+      case "$erc" in
+        2) pending=1 ;;
+        3) rc=1; refused_writes=1 ;;
+        *)
+          printf 'vaultkeeper: pending escalation queue not drained: %s\n' "$pending_file" >&2
+          rc=1
+          pending=1
+          ;;
+      esac
+    }
+  fi
 
   # 1. Count current metrics
   local q_dir="$vault/.vaultkeeper-quarantine"
@@ -171,8 +283,6 @@ keeper_monitor_tick() {
   # 5. Alerting: gated strictly on $vault/CEO/alerts being a real directory under
   # the canonical vault (#237) — a symlinked CEO/alerts publishing outside is
   # refused as a whole rather than followed component by component.
-  local canonical="" refused_writes=0 erc
-  canonical="$(cd "$vault" 2>/dev/null && pwd -P)" || canonical=""
   if [ -d "$vault/CEO/alerts" ]; then
     if [ -z "$canonical" ]; then
       printf 'vaultkeeper: monitor refusing alert writes; %s itself is not resolvable\n' "$vault" >&2
@@ -223,7 +333,15 @@ EOF
       if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
           "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+          || {
+            erc=$?
+            case "$erc" in
+              2) pending=1 ;;
+              3) rc=1; refused_writes=1 ;;
+              4) rc=1; park_failed=1 ;;
+              *) rc=1 ;;
+            esac
+          }
       fi
     fi
 
@@ -263,16 +381,30 @@ EOF
       if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
           "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
-          || { erc=$?; rc=1; [ "$erc" -ne 3 ] || refused_writes=1; }
+          || {
+            erc=$?
+            case "$erc" in
+              2) pending=1 ;;
+              3) rc=1; refused_writes=1 ;;
+              4) rc=1; park_failed=1 ;;
+              *) rc=1 ;;
+            esac
+          }
       fi
     fi
   fi
 
-  # 6. Save state in cache. A refused alert destination is not persisted: the
-  # transition it belongs to must still be refirable on the next tick, or a
-  # repaired symlink would lose the escalation for that incident forever (#237).
+  # Keep the transition eligible for retry while delivery is outstanding.
   if [ "$refused_writes" = 1 ]; then
     printf 'vaultkeeper: monitor state not saved: alert destinations refused\n' >&2
+    return "$rc"
+  fi
+  if [ "$park_failed" = 1 ]; then
+    printf 'vaultkeeper: monitor state not saved: escalation could not be queued\n' >&2
+    return 1
+  fi
+  if [ "$pending" = 1 ]; then
+    printf 'vaultkeeper: monitor state not saved: escalations deferred to the pending queue\n' >&2
     return "$rc"
   fi
   local s_tmp
