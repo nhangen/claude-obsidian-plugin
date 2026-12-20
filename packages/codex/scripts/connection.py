@@ -189,6 +189,17 @@ def admitted(value):
         if slots["current"] is None or slots["disabled"] is not None:
             fail("runtime is disabled or not installed; startup never installs")
         pin = BOOTSTRAP["read_pin"]()
+        # Without this, a current slot pointing at some other release falls through to
+        # codex_verify, which raises an OwnershipError that is not a ConnectionError, so
+        # the operator only gets "configuration, policy, or runtime verification failed"
+        # with no way to tell that setup never finished. (#294)
+        if slots["current"] != pin["releaseId"]:
+            fail(
+                "installed runtime does not match the packaged release pin; "
+                "run setup again with --apply using the runtime bootstrap: "
+                'python3 -I -B "<installed-plugin>/skills/setup/scripts/bootstrap-runtime.py" '
+                '--prefix "<configured-runtime-prefix>" --apply'
+            )
         bundle = prefix / "releases" / slots["current"]
         CAPTURE["codex_verify"](
             {
