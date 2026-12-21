@@ -2838,6 +2838,34 @@ class AddCommitTests(unittest.TestCase):
                 self.assert_never_ran(self.add(repo), "excluded")
         self.assert_reached_client(self.add(self.repository("Private-sibling")))
 
+    def test_add_commit_withholds_a_repository_containing_an_excluded_repository(
+        self,
+    ):
+        outer = self.repository("outer")
+        inner = self.repository("outer/secret")
+        self.owner_record(excluded_projects=[str(inner)])
+        # The excluded folder is a project of its own with its own history, so
+        # the outer commit record carries paths into it. That is the leak.
+        self.assert_never_ran(self.add(outer), "excluded but sits inside")
+        # The excluded repository on its own is still refused by the existing
+        # check, unchanged by this one.
+        self.assert_never_ran(self.add(inner), "excluded for this repository")
+
+    def test_add_commit_withholds_an_excluded_subfolder_inside_a_repository(
+        self,
+    ):
+        outer = self.repository("outer")
+        (outer / "vendor").mkdir()
+        self.owner_record(excluded_projects=[str(outer / "vendor")])
+        # The operator excluded a path inside this repository. Its contents are
+        # not to be captured, and the whole commit record is withheld rather
+        # than narrowed to the paths outside the exclusion.
+        self.assert_never_ran(self.add(outer), "excluded but sits inside")
+        # Removing the exclusion restores capture; nothing else about the
+        # repository changed.
+        self.owner_record(excluded_projects=[])
+        self.assert_reached_client(self.add(outer))
+
     def test_add_commit_matches_an_exclusion_typed_in_another_case(self):
         private = self.repository("Private")
         typed = self.case / "private"
@@ -2845,6 +2873,101 @@ class AddCommitTests(unittest.TestCase):
             self.skipTest("needs a case-insensitive filesystem")
         self.owner_record(excluded_projects=[str(typed)])
         self.assert_never_ran(self.add(private), "excluded")
+
+    def test_add_commit_withholds_an_exclusion_with_a_case_aliased_ancestor(self):
+        outer = self.repository("Outer")
+        typed = self.case / "outer"
+        if not (typed.exists() and typed.samefile(outer)):
+            self.skipTest("needs a case-insensitive filesystem")
+        vendor = outer / "vendor"
+        vendor.mkdir()
+        (vendor / "tracked.txt").write_text("fixture\n")
+        self.git(outer, "add", "vendor/tracked.txt")
+        self.git(outer, "commit", "-qm", "track vendor fixture")
+        self.owner_record(excluded_projects=[str(typed / "vendor")])
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                self.assert_never_ran(
+                    self.add(outer, owner=owner), "excluded but sits inside"
+                )
+
+    def test_add_commit_checks_exclusions_under_each_registered_worktree(self):
+        main = self.repository("main checkout")
+        linked = self.case / "linked checkout\nfixture"
+        self.git(main, "worktree", "add", "-q", "--detach", str(linked))
+        (main / "vendor").mkdir()
+        (linked / "vendor").mkdir()
+        other = self.repository("other checkout\nfixture")
+        for owner in OWNERS:
+            for excluded_root, requested_root in ((main, linked), (linked, main)):
+                with self.subTest(owner=owner, requested=requested_root):
+                    self.owner_record(excluded_projects=[str(excluded_root / "vendor")])
+                    self.assert_never_ran(
+                        self.add(requested_root, owner=owner), "excluded but sits inside"
+                    )
+            self.assert_reached_client(self.add(other, owner=owner))
+            self.record.unlink()
+
+    def test_add_commit_refuses_linked_capture_when_primary_root_is_unavailable(self):
+        primary = self.case / "primary checkout"
+        metadata = self.case / "separate metadata"
+        self.git(
+            self.case, "init", "-q", "--separate-git-dir", str(metadata), str(primary)
+        )
+        self.git(primary, "commit", "-q", "--allow-empty", "-m", "fixture")
+        linked = self.case / "linked checkout"
+        self.git(primary, "worktree", "add", "-q", "--detach", str(linked))
+        excluded = primary / "vendor"
+        excluded.mkdir()
+
+        bare = self.case / "bare repository"
+        bare_linked = self.case / "bare linked checkout"
+        self.git(self.case, "clone", "-q", "--bare", str(primary), str(bare))
+        self.git(bare, "worktree", "add", "-q", "--detach", str(bare_linked))
+
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                self.owner_record(excluded_projects=[str(excluded)])
+                self.assert_never_ran(
+                    self.add(linked, owner=owner), "primary worktree identity unavailable"
+                )
+                self.assert_reached_client(self.add(bare_linked, owner=owner))
+                self.owner_record(excluded_projects=[str(bare)])
+                self.assert_reached_client(self.add(primary, owner=owner))
+                self.record.unlink()
+
+    def test_add_commit_checks_the_primary_git_pointer_when_git_lists_metadata(self):
+        primary = self.case / "primary checkout"
+        metadata = self.case / "separate metadata"
+        metadata.mkdir()
+        self.git(
+            self.case, "init", "-q", "--separate-git-dir",
+            str(metadata / ".git"), str(primary),
+        )
+        self.git(primary, "commit", "-q", "--allow-empty", "-m", "fixture")
+        linked = self.case / "linked checkout"
+        self.git(primary, "worktree", "add", "-q", "--detach", str(linked))
+        other = self.repository("unrelated")
+
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                self.owner_record(excluded_projects=[str(primary / "missing vendor")])
+                self.assert_never_ran(
+                    self.add(linked, owner=owner), "excluded but sits inside"
+                )
+                self.assert_reached_client(self.add(other, owner=owner))
+                self.record.unlink()
+
+    def test_add_commit_requires_updating_the_exclusion_after_moving_the_folder(self):
+        outer = self.repository("outer")
+        excluded = outer / "vendor"
+        excluded.mkdir()
+        moved = self.case / "vendor"
+        self.owner_record(excluded_projects=[str(excluded)])
+        excluded.rename(moved)
+        self.assert_never_ran(self.add(outer), "update or remove the configured exclusion")
+        self.owner_record(excluded_projects=[str(moved)])
+        self.assert_reached_client(self.add(outer))
 
     def test_add_commit_ignores_git_variables_when_checking_exclusions(self):
         private = self.repository("Private")
@@ -2864,6 +2987,30 @@ class AddCommitTests(unittest.TestCase):
         plain.mkdir()
         self.assert_never_ran(self.add(plain), "repository identity unavailable")
         self.assert_never_ran(self.add(plain), "not a git repository")
+
+    def test_add_commit_refuses_an_incomplete_worktree_list(self):
+        other = self.repository("other")
+        self.owner_record(excluded_projects=[str(self.case / "gone")])
+        real_git = shutil.which("git")
+        self.assertIsNotNone(real_git)
+        tools = self.case / "tools"
+        tools.mkdir()
+        fake = tools / "git"
+        fake.write_text(
+            "#!" + sys.executable + "\n"
+            "import os, sys\n"
+            "if sys.argv[3:5] == ['worktree', 'list']:\n"
+            "    print('worktree ' + sys.argv[2])\n"
+            "    sys.exit(0)\n"
+            "os.execv(" + repr(real_git) + ", sys.argv)\n"
+        )
+        fake.chmod(0o700)
+        self.env["PATH"] = str(tools) + os.pathsep + self.env["PATH"]
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                self.assert_never_ran(
+                    self.add(other, owner=owner), "worktree identity unavailable"
+                )
 
     def test_add_commit_names_a_missing_git(self):
         other = self.repository("other")

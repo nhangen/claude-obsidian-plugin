@@ -197,8 +197,15 @@ arguments; the agent adds context and saves from the session's project folder.
 
 Before it calls the client, the command holds the shared admission lock and
 refuses unless ownership is `mcp` and `stable` and the setup is registered. It
-also refuses a repository inside a folder excluded with `--exclude-project`,
-including a linked worktree outside that folder whose git directory is inside it.
+checks the requested repository root, its shared Git directory, and all
+registered worktree roots against paths configured with `--exclude-project`.
+If one of those locations is inside an excluded folder, or contains one, the
+whole commit record is withheld. Update or remove the configured exclusion to
+resume capture. If you move the folder, update the exclusion to its new location.
+The command also checks Git directory pointers above excluded paths when
+Git lists a separate metadata directory for the primary checkout. A linked
+checkout is also refused when Git reports only the shared Git directory for
+its non-bare primary checkout.
 The client checks that a lock descriptor is open, which stops accidental direct
 calls; it isn't a security boundary against the agent. The command needs a client
 release that has `add-commit`, and hook guidance offers it only with such a
