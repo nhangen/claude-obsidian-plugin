@@ -153,7 +153,50 @@ for LIB in \
       [ ! -e "$PM/outside-dir/rel.md" ] || fail "swap wrote through relative symlinked parent directory"
     )
 
-    rm -rf "$PM/sym-parent" "$PM/outside-dir"
+    # Two links lead to a sibling fixture whose final parent is a real directory.
+    HOP_FIXTURE="$(mktemp -d "$TMP/two-hop-XXXXXX")"
+    mkdir -p "$PM/realdir/inner" "$HOP_FIXTURE/outside"
+    ln -s "$HOP_FIXTURE" "$PM/realdir/sym-parent"
+    ln -s "../sym-parent" "$PM/realdir/inner/sym"
+    HOP_REAL="$HOP_FIXTURE/outside/note.md"
+    HOP_TARGET="$PM/realdir/inner/sym/outside/note.md"
+    printf 'original\n' > "$HOP_REAL"
+    [ -L "$PM/realdir/inner/sym" ] && [ -L "$PM/realdir/sym-parent" ] \
+      && [ "$HOP_TARGET" -ef "$HOP_REAL" ] || fail "two-hop fixture does not resolve to the sibling sentinel"
+
+    PT_HOP="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'two-hop\n' > "$PT_HOP"
+    if HOP_ERR="$(keeper_swap_or_clean "$PT_HOP" "$HOP_TARGET" 2>&1)"; then
+      fail "swap accepted target under a two-link parent chain ($LIB)"
+    else
+      [ "$?" -eq 1 ] || fail "swap returned an unexpected status for the two-link parent chain ($LIB)"
+    fi
+    grep -qF "parent directory is a symlink" <<<"$HOP_ERR" || fail "two-hop parent symlink rejection message missing; got: $HOP_ERR"
+    [ ! -e "$PT_HOP" ] && [ ! -L "$PT_HOP" ] || fail "staged temp was not discarded on two-hop parent symlink rejection"
+    cmp -s "$HOP_REAL" <(printf 'original\n') || fail "swap changed the sibling sentinel through the two-link chain"
+
+    # Dangling symlinked parent: nothing to resolve, so the last two guards above do not
+    # apply — the walk must refuse on the link itself rather than failing later at the mv
+    # with a less actionable message, and still discard the temp (#249).
+    ln -s "$PM/nowhere" "$PM/deadlink"
+    PT_DEAD="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'dangling-parent\n' > "$PT_DEAD"
+    if DEAD_ERR="$(keeper_swap_or_clean "$PT_DEAD" "$PM/deadlink/note.md" 2>&1)"; then
+      fail "swap accepted a target under a dangling symlinked parent ($LIB)"
+    fi
+    grep -qF "parent directory is a symlink" <<<"$DEAD_ERR" || fail "dangling parent symlink rejection message missing; got: $DEAD_ERR"
+    [ ! -e "$PT_DEAD" ] || fail "staged temp was not discarded on dangling parent symlink rejection"
+    [ ! -e "$PM/nowhere/note.md" ] || fail "swap created a file under a dangling symlinked parent"
+
+    # The same update through the sibling fixture's real path must work.
+    PT_OK="$(mktemp "$PM/.t-XXXXXX")"
+    printf 'two-hop\n' > "$PT_OK"
+    keeper_swap_or_clean "$PT_OK" "$HOP_REAL" \
+      || fail "swap refused a target whose parent chain is all real directories ($LIB)"
+    cmp -s "$HOP_REAL" <(printf 'two-hop\n') || fail "control swap did not update the sibling sentinel"
+    [ ! -e "$PT_OK" ] || fail "control swap left the staged temp behind"
+
+    rm -rf "$PM/sym-parent" "$PM/outside-dir" "$PM/realdir" "$PM/deadlink" "$HOP_FIXTURE"
   )
 done
 
