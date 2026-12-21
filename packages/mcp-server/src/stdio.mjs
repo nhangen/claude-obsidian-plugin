@@ -768,8 +768,6 @@ export async function keeperSave({ title, body, folder_hint, type, links, sessio
     if (!dailyPath) throw codedError("CONFIG_INVALID", "session_link_date requires a configured daily_path");
     args.push("--session-link-date", session_link_date, "--daily-path", dailyPath);
   }
-  // tags stay an array here: the keeper splits on commas and sanitizes each one,
-  // so the wire form keeps one MCP string per tag instead of pre-joining.
   if (tags && tags.length > 0) args.push("--tags", tags.join(","));
   if (date) args.push("--date", date);
   return executeKeeperWrite(
@@ -1050,7 +1048,8 @@ const metadataInput = z.strictObject({ repository: nonBlankText(maxRepositoryPat
 const safeText = (max) => z.string().max(max).regex(/^[^\u0000-\u001F\u007F]*$/);
 const noteTitle = z.string().trim().min(1).max(240).regex(/^[^\/\\\u0000-\u001F\u007F]*$/);
 const safeFolder = z.string().trim().min(1).max(1024).regex(/^(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+(?:\/(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+)*$/);
-const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007F]*$/);
+// The keeper drops anything outside a-z0-9-, so a tag needs a letter or digit to survive.
+const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007F]*[A-Za-z0-9][^,\[\]\u0000-\u001F\u007F]*$/);
 const keeperSaveInput = z.strictObject({
   title: safeText(240).trim().min(1).refine((value) => Boolean(normalizedKeeperSaveTarget(value, "Inbox")), "title must be a note name without path separators"),
   body: z.string().min(1).max(65536),

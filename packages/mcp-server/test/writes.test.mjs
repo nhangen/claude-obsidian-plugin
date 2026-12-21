@@ -359,10 +359,14 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
     ["tab", "a\tb"],
     ["unit-separator", "a\u001fb"],
     ["delete", "a\u007fb"],
+    ["blank", ""],
+    ["two-blanks", ["", ""]],
+    ["only-punctuation", "!!!"],
+    ["usable-then-unusable", ["ok", "!!!"]],
   ];
   const inbox = join(vaultPath, "Inbox");
   for (const [index, [label, tag]] of invalidTags.entries()) {
-    await t.test(`rejects a tag containing ${label}`, async () => {
+    await t.test(`rejects tags: ${label}`, async () => {
       const inboxBefore = (await readdir(inbox)).sort();
       const id = index + 10;
       const requestId = `request-bad-${label}`;
@@ -375,7 +379,7 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
           name: "obsidian_keeper_save",
           arguments: {
             title: `Bad ${label}`, body: "Rejected", resolved: true, folder_hint: "Inbox",
-            tags: [tag], idempotency_key: idempotencyKey, request_id: requestId,
+            tags: [].concat(tag), idempotency_key: idempotencyKey, request_id: requestId,
           },
         },
       }, id);
