@@ -8,17 +8,17 @@
     "sha256": "818e0a8b4ec2196a7ce4fbf1d5fa2520e1397b73a04920127147920d14f2c93d"
   },
   "release": {
-    "tag": "mcp-v0.3.0",
-    "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/tag/mcp-v0.3.0",
+    "tag": "mcp-v0.2.0",
+    "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/tag/mcp-v0.2.0",
     "sourceCommit": "b1bb8bc29593c7c37ccbead8bf1f3d778faf903a",
     "asset": {
-      "name": "claude-obsidian-mcp-server-0.3.0.tgz",
-      "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/download/mcp-v0.3.0/claude-obsidian-mcp-server-0.3.0.tgz",
+      "name": "claude-obsidian-mcp-server-0.2.0.tgz",
+      "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/download/mcp-v0.2.0/claude-obsidian-mcp-server-0.2.0.tgz",
       "sha256": "b78c0dfaa0f03456dff107bf8c93d54d22b945fb0b911010058f2505def584a4"
     },
     "metadata": {
-      "name": "claude-obsidian-mcp-server-0.3.0.release.json",
-      "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/download/mcp-v0.3.0/claude-obsidian-mcp-server-0.3.0.release.json",
+      "name": "claude-obsidian-mcp-server-0.2.0.release.json",
+      "url": "https://github.com/nhangen/claude-obsidian-plugin/releases/download/mcp-v0.2.0/claude-obsidian-mcp-server-0.2.0.release.json",
       "sha256": "7bf5436f720468073889ef200a3d01a272660b8a76a69280ae5ceca5702b464e"
     }
   },
