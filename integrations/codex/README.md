@@ -51,8 +51,10 @@ subdirectories and non-Git session-only workspaces use the public runtime's
 private routing state. Claude ownership and normal-home configuration are not
 replaced. See [the package activation contract](../../packages/codex/README.md#native-capture-activation).
 
-This source capability depends on public runtime support merged at
-`f511884950777179de8e5bc47a2a5dd2bca52b7c` and published in `client-v0.3.3`.
+This source capability depends on public runtime support pinned by the packaged
+`client-v0.3.9` release pin; see
+`packages/codex/skills/setup/scripts/client-v0.3.9.pin.json` for the source
+commit that is the only copy of the pin.
 Installation, hook trust and capture activation are separate gates. Administrator-managed
 activation is not shipped by this slice, and unselected managed delivery cannot duplicate
 plugin events.
