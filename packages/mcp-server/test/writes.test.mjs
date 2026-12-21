@@ -335,6 +335,21 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
   assert.match(note, /^---\n(?:.*\n)*?tags: \[alpha, beta-two\]\n(?:.*\n)*?---/);
   assert.match(note, /^---\n(?:.*\n)*?date: 2026-03-15\n(?:.*\n)*?---/);
 
+  const punctuated = await server.request({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: {
+      name: "obsidian_keeper_save",
+      arguments: {
+        title: "Punctuated Tags", body: "Sample body content", resolved: true, folder_hint: "Inbox",
+        tags: ["my_tag", "a@b", "c^d"], idempotency_key: "save-tags-2", request_id: "request-save-tags-2",
+      },
+    },
+  }, 4);
+  assert.equal(punctuated.result.isError, false, JSON.stringify(punctuated.result.structuredContent));
+  assert.match(await readFile(join(vaultPath, "Inbox", "Punctuated Tags.md"), "utf8"), /^---\n(?:.*\n)*?tags: \[my-tag, ab, cd\]\n(?:.*\n)*?---/);
+
   const invalidTags = [
     ["comma", "a,b"],
     ["open-bracket", "a["],
