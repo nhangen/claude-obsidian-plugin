@@ -65,6 +65,12 @@ esac
 
 SHA="unresolved"
 ROOT=""
+# The branch checked out before the call ran. `gh pr merge --delete-branch` checks
+# out the base branch before the PostToolUse hook runs, so by then the current
+# branch no longer names the PR that was just merged. A branch name is also a valid
+# `gh pr view` selector, which lets the post-hook recover the right PR when
+# `gh pr merge` named none.
+BRANCH=""
 REPO_DIR="$(cc_find_repo_dir "$PAYLOAD_CWD")" || REPO_DIR=""
 if [ -n "$REPO_DIR" ]; then
   ROOT=$(git -C "$REPO_DIR" rev-parse --show-toplevel 2>/dev/null) || ROOT="$REPO_DIR"
@@ -74,6 +80,9 @@ if [ -n "$REPO_DIR" ]; then
   case "$SHA" in
     *[!0-9a-f]*|'') SHA="none" ;;
   esac
+  if BRANCH_REF=$(git -C "$REPO_DIR" symbolic-ref --quiet HEAD 2>/dev/null) && [[ "$BRANCH_REF" == refs/heads/* ]]; then
+    BRANCH="${BRANCH_REF#refs/heads/}"
+  fi
 elif [ -z "$INTENT" ]; then
   # Nothing resolved and the command named nothing, so there is no repository this
   # snapshot could be *about*. Writing one anyway produced a sha that matches no
@@ -117,7 +126,7 @@ REFLOG_SHA=unavailable
 if [ -n "$ROOT" ]; then
   REFLOG_SHA=$(python3 "$SCRIPT_DIR/lib/capture-owner.py" reflog --project "$ROOT" 2>/dev/null) || REFLOG_SHA=unavailable
 fi
-if { printf 'sha=%s\nroot=%s\nintent=%s\nreflog_sha256=%s\n' "$SHA" "$ROOT" "$INTENT" "$REFLOG_SHA" > "$TMP_FILE"; } 2>/dev/null; then
+if { printf 'sha=%s\nroot=%s\nbranch=%s\nintent=%s\nreflog_sha256=%s\n' "$SHA" "$ROOT" "$BRANCH" "$INTENT" "$REFLOG_SHA" > "$TMP_FILE"; } 2>/dev/null; then
   if mv -f "$TMP_FILE" "$SNAP_FILE" 2>/dev/null; then
     WROTE=1
   fi

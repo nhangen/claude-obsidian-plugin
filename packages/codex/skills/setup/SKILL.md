@@ -290,6 +290,16 @@ Initial adoption refuses a profile whose interpreter differs from the running
 trusted launcher. Do not execute an interpreter path read from an untrusted
 profile as a workaround. Existing registered profiles retain their pinned launcher.
 
+`codex-status` reports `release_drift` when the binding's `releaseId` is not the
+pinned one, naming both identities and the tag they came from. Activation keeps
+the release it ran with, and a profile cannot be rebound to another bundle, so a
+pin bump leaves an older client capturing without failing. The upgrade path is to
+run the activation plan above again against the pinned release directory with a
+new `--create-profile` and a new private profile; the retained older profile keeps
+its own evidence and drain inventory instead of being rewritten.
+If the packaged pin cannot be read, `codex-status` reports a
+`release_drift_error` alongside the configured binding.
+
 Before apply, stop older Codex sessions and cached writers, upgrade their guards,
 inspect legacy history, and resolve pending captures through their original
 recovery route. Do not delete or reclassify evidence to obtain a clear drain.

@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: nhangen/obsidian-mcp
-          ref: f511884950777179de8e5bc47a2a5dd2bca52b7c
+          ref: a0f3ce16c58663488861a88780ce243e0f52e5e9
           path: .test-deps/obsidian-mcp
           persist-credentials: false
 
@@ -38,6 +38,16 @@ jobs:
           node-version: 24.9.0
           cache: npm
           cache-dependency-path: packages/mcp-server/package-lock.json
+
+      - name: Build the public capture runtime fixture
+        # The pinned public packer bundles dist/stdio.mjs into every release, and
+        # dist/ is gitignored upstream, so a bare checkout cannot be packed. Build
+        # it so the suites exercise the runtime they ship against (#296).
+        working-directory: .test-deps/obsidian-mcp
+        run: |
+          npm ci
+          npm run build
+          test -s dist/stdio.mjs
 
       - name: Set expected origin for MCP tests
         run: git remote set-url origin https://github.com/nhangen/claude-obsidian-plugin

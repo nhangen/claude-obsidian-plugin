@@ -107,9 +107,8 @@ protocol and an initialized tools capability object before the client sends any
 initialized notification or tool request. The server's version number does not
 affect acceptance.
 
-The default target is
-`Projects/Development/<org>/<repo>/<date>.md`. The retained `mtf-builder`
-override writes `Altamira/mtf-builder/commits/<date>-mtf-builder-commits.md`.
+The target is
+`Projects/Development/<org>/<repo>/<date>.md`.
 The section includes commit-local time and the full hash; the body includes the
 branch and supplied context. A deterministic idempotency key is derived from the
 sanitized repository identity and full commit hash, so changed context under the

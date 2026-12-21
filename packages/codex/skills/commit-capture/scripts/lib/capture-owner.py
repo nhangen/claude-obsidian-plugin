@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import selectors
 import shlex
 import signal
@@ -1344,24 +1345,31 @@ def repository_environment():
     return {k: v for k, v in os.environ.items() if k not in redirects}
 
 
-def check_excluded_repository(current, repo):
-    """Refuse a repository that is, or shares its git directory with, an excluded one."""
-    exclusions = [excluded_path(e) for e in current.get("excluded_projects", [])]
-    if not exclusions:
-        return
+def repository_contains(root, path):
+    if path.is_relative_to(root):
+        return True
+    try:
+        identity = root.stat()
+        for node in (path, *path.parents):
+            try:
+                if os.path.samestat(node.stat(), identity):
+                    return True
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        raise OwnershipError(
+            "cannot compare --repo with an excluded folder; nothing captured"
+        ) from error
+    return False
+
+
+def repository_git(repo, *arguments):
     try:
         found = subprocess.run(
-            [
-                "git",
-                "-C",
-                repo,
-                "rev-parse",
-                "--path-format=absolute",
-                "--show-toplevel",
-                "--git-common-dir",
-            ],
+            ["git", "-C", repo, *arguments],
             capture_output=True,
-            text=True,
             env=repository_environment(),
             check=False,
             timeout=5,
@@ -1374,31 +1382,118 @@ def check_excluded_repository(current, repo):
         raise OwnershipError(
             "git could not be run for --repo; nothing captured"
         ) from error
-    lines = found.stdout.splitlines()
-    if found.returncode or len(lines) != 2:
-        detail = found.stderr.strip().splitlines()[:1]
-        raise OwnershipError(
-            ": ".join(["repository identity unavailable; nothing captured", *detail])
-        )
-    # A linked worktree can sit outside the excluded folder; its git directory
-    # cannot.
-    for line in lines:
-        location = canonical_path(line)
-        for excluded in exclusions:
+    if found.returncode:
+        message = "repository identity unavailable; nothing captured"
+        if b"not a git repository" in found.stderr:
+            message += ": not a git repository"
+        raise OwnershipError(message)
+    return found.stdout
+
+
+def repository_path(raw, *, strict=False):
+    path = Path(os.fsdecode(raw))
+    if b"\0" in raw or not path.is_absolute():
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    location = canonical_path(path, strict=strict)
+    if strict and not location.is_dir():
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    return location
+
+
+def repository_git_path(repo, flag):
+    stdout = repository_git(repo, "rev-parse", "--path-format=absolute", flag)
+    if not stdout.endswith(b"\n"):
+        raise OwnershipError("repository identity unavailable; nothing captured")
+    return repository_path(stdout[:-1], strict=True)
+
+
+def repository_locations(repo):
+    requested_root = repository_git_path(repo, "--show-toplevel")
+    common = repository_git_path(repo, "--git-common-dir")
+    locations = [requested_root, common]
+    stdout = repository_git(repo, "worktree", "list", "--porcelain", "-z")
+    records = stdout.split(b"\0\0")
+    if len(records) < 2 or records[-1]:
+        raise OwnershipError("repository worktree identity unavailable; nothing captured")
+    for index, record in enumerate(records[:-1]):
+        header, separator, attributes = record.partition(b"\0")
+        if not separator or not header.startswith(b"worktree "):
+            raise OwnershipError(
+                "repository worktree identity unavailable; nothing captured"
+            )
+        root = repository_path(header[len(b"worktree "):])
+        if index == 0 and b"bare" not in attributes.split(b"\0"):
             try:
-                # Nothing git reports can sit inside a folder that is gone.
-                matched = excluded.exists() and any(
-                    node.exists() and os.path.samefile(node, excluded)
-                    for node in (location, *location.parents)
-                )
+                # With a separate Git directory, Git can list the metadata as
+                # the primary entry even though the primary checkout is elsewhere.
+                if (
+                    root.samefile(common)
+                    and not repository_git_path(repo, "--git-dir").samefile(common)
+                ):
+                    raise OwnershipError(
+                        "repository primary worktree identity unavailable; nothing captured"
+                    )
             except OSError as error:
                 raise OwnershipError(
-                    "cannot compare --repo with an excluded folder; nothing captured"
+                    "repository primary worktree identity unavailable; nothing captured"
                 ) from error
-            if matched:
+        locations.append(root)
+    return common, dict.fromkeys(locations)
+
+
+def primary_git_pointer_matches(path, common):
+    # Match Git's gitfile size limit and line ending handling.
+    limit = 1024 * 1024
+    prefix = b"gitdir: "
+    for ancestor in (path, *path.parents):
+        pointer = ancestor / ".git"
+        try:
+            if not pointer.is_file():
+                continue
+            descriptor = os.open(pointer, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    continue
+                content = stream.read(limit + 1)
+            if len(content) > limit or not content.startswith(prefix):
+                continue
+            target = content[len(prefix):].rstrip(b"\r\n")
+            if (
+                target
+                and b"\0" not in target
+                and (ancestor / os.fsdecode(target)).samefile(common)
+            ):
+                return True
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as error:
+            raise OwnershipError(
+                "cannot compare --repo with an excluded folder; nothing captured"
+            ) from error
+    return False
+
+
+def check_excluded_repository(current, repo):
+    """Refuse a repository that overlaps a configured exclusion."""
+    exclusions = [excluded_path(e) for e in current.get("excluded_projects", [])]
+    if not exclusions:
+        return
+    common, locations = repository_locations(repo)
+    for location in locations:
+        for excluded in exclusions:
+            if repository_contains(excluded, location):
                 raise CaptureUnavailable(
                     "Obsidian capture excluded for this repository; nothing captured"
                 )
+    for excluded in exclusions:
+        if any(repository_contains(location, excluded) for location in locations) or (
+            primary_git_pointer_matches(excluded, common)
+        ):
+            raise CaptureUnavailable(
+                "Obsidian capture withheld: the configured folder is excluded but "
+                "sits inside this repository; update or remove the configured "
+                "exclusion to resume capture, nothing captured"
+            )
 
 
 def setup_profile(home):
@@ -1698,6 +1793,51 @@ def validate_codex_record(value, home):
     if selected not in retained:
         raise OwnershipError("selected Codex profile missing from drain inventory")
     return value
+
+
+def codex_pin():
+    """Read the Codex package's sibling setup pin when running the packaged copy."""
+    here = Path(__file__).resolve().parent
+    if here.parts[-4:] != ("skills", "commit-capture", "scripts", "lib"):
+        return None
+    reader = here.parents[2] / "setup/scripts/bootstrap-runtime.py"
+    reader_error = "packaged release pin reader unavailable; Codex capture drift unreported"
+    try:
+        if reader.resolve(strict=True) != reader or not reader.is_file():
+            raise OwnershipError(reader_error)
+        read_pin = runpy.run_path(str(reader))["read_pin"]
+    except OwnershipError:
+        raise
+    except Exception as error:
+        raise OwnershipError(reader_error) from error
+    try:
+        return read_pin()
+    except Exception as error:
+        raise OwnershipError(
+            "packaged release pin unreadable or invalid; Codex capture drift unreported"
+        ) from error
+
+
+def codex_drift(record, pin):
+    """Report a binding still running a release older or newer than the pin.
+
+    Activation intentionally keeps the client release it was activated with,
+    and codex_profile refuses to rebind an existing profile to another bundle,
+    so a pin bump leaves a working but older capture that nothing reports.
+    """
+    pinned = pin.get("releaseId") if isinstance(pin, dict) else None
+    if not isinstance(record, dict) or not isinstance(pinned, str):
+        return None
+    release_id = record.get("releaseId")
+    if not isinstance(release_id, str) or release_id == pinned:
+        return None
+    return dict(
+        release_id=release_id,
+        pinned_release_id=pinned,
+        pinned_tag=pin.get("tag"),
+        upgrade="re-run codex-activate against the pinned release directory with "
+        "--create-profile; an existing attached profile cannot be rebound",
+    )
 
 
 def codex_inventory():
@@ -2933,6 +3073,15 @@ def codex_main():
                 ownership=record,
                 global_ownership=ownership(read_only=True),
             )
+            if record is not None:
+                try:
+                    pin = codex_pin()
+                except OwnershipError as error:
+                    result["release_drift_error"] = str(error)
+                else:
+                    drift = codex_drift(record, pin)
+                    if drift is not None:
+                        result["release_drift"] = drift
         else:
             result = codex_transition(args, home)
     except (

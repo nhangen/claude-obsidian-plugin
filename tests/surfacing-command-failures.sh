@@ -72,8 +72,12 @@ for fault_case in "$@"; do
     V="$TMP/$fault_case"; mkdir -p "$V/Inbox"
     printf -- '---\ntags: [x]\n---\nold\n' > "$V/old-gap.md"
     printf 'human pending content\n' > "$V/Pending.md"
+    # A config is frontmatter-delimited, like every config setup writes and every
+    # other reader requires. Without the markers the shared reader warns and
+    # resolves nothing, so the seed tick would find no vault and this suite would
+    # fail on a missing snapshot rather than on a command failure.
     CFG="$TMP/$fault_case.local.md"
-    printf 'vault_path: %s\nfrontmatter_required: tags type\nkeeper_host_priority: test-host\n' "$V" > "$CFG"
+    printf -- '---\nvault_path: %s\nfrontmatter_required: tags type\nkeeper_host_priority: test-host\n---\n' "$V" > "$CFG"
     OBSIDIAN_LOCAL_MD="$CFG" VAULTKEEPER_HOST=test-host \
       bash "$ROOT_DIR/scripts/vaultkeeper-tick.sh" >"$TMP/seed.out" 2>&1 \
       || fail "$fault_case: seed tick failed: $(cat "$TMP/seed.out")"
