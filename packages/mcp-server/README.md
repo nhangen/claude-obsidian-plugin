@@ -217,9 +217,12 @@ tarball, and the Node.js and npm versions used to build it. It intentionally has
 no timestamp or runner-specific fields.
 
 After a release is published, update the commits, tag, names, URLs, and digests in
-`packages/client/catalog.json`, then run
+`packages/client/catalog.json`, and the release name in `packages/client/README.md`
+and `tests/obsidian-mcp-client.test.sh`. Then run
 `python3 scripts/verify-mcp-client-pin.py --published` from the repository root to
-check them against the published assets. CI runs the same check. A contract change
+check them against the published assets. CI runs the same check, and fails on
+branches and pull requests from the moment the release tag is pushed until this
+update merges, so make it the next change. A contract change
 must also bump the package version; until that version is published, the catalog's
 release block stays on the last release and the packed client must not be distributed.
 
