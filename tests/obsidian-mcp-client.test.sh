@@ -38,7 +38,7 @@ contract_bytes = pathlib.Path(sys.argv[2]).read_bytes()
 assert manifest["bundleVersion"] == 1
 assert manifest["mcpRemotePackage"] == "mcp-remote@0.14.3"
 assert manifest["pinnedServer"]["release"] == "mcp-v0.2.0"
-assert manifest["pinnedServer"]["contractVersion"] == "0.1.3"
+assert manifest["pinnedServer"]["contractVersion"] == "0.3.0"
 assert len(manifest["pinnedServer"]["contractSha256"]) == 64
 assert hashlib.sha256(contract_bytes).hexdigest() == manifest["pinnedServer"]["contractSha256"]
 daily_properties = json.loads(contract_bytes)["tools"]["obsidian_daily_append"]["inputSchema"]["properties"]

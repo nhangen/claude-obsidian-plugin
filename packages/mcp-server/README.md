@@ -123,7 +123,8 @@ error contract instead of leaking SDK validation text.
 
 `obsidian_keeper_save` accepts `title`, `body`, required `resolved: true` and
 `folder_hint`, plus optional `type`,
-`links`, and `session_link_date` (links the note from that day's daily note; needs a valid `daily_path`), plus optional `idempotency_key` and `request_id`. Required frontmatter the
+`links`, and `session_link_date` (links the note from that day's daily note; needs a valid `daily_path`), plus optional
+`date` (a `YYYY-MM-DD` write date recorded in frontmatter) and `tags` (up to 20 items, each at most 100 characters, with at least one ASCII letter or digit, and free of `,`, `[`, `]`, and control characters; the keeper stores them lowercase, turns spaces and `_` into `-`, and removes anything else outside `a-z0-9-`), plus optional `idempotency_key` and `request_id`. Required frontmatter the
 body lacks is filled at write time per the vault's `frontmatter_required`
 config (tags inferred from the target folder, date from a filename date or the
 write date); existing frontmatter keys are never replaced. `folder_hint` is

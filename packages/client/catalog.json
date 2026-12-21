@@ -4,8 +4,8 @@
     "repository": "nhangen/claude-obsidian-plugin",
     "commit": "b1bb8bc29593c7c37ccbead8bf1f3d778faf903a",
     "path": "packages/mcp-server/contract.json",
-    "contractVersion": "0.1.3",
-    "sha256": "bc2000589e90ac8306fdc8516ab3a5bfb7e1657eb3d9197548103ab74d6fe324"
+    "contractVersion": "0.3.0",
+    "sha256": "e19131103ea126a33a879f9c0ba294b6ff79ab5a29e3f0f9133b04911bfe5e0c"
   },
   "release": {
     "tag": "mcp-v0.2.0",
