@@ -41,10 +41,9 @@ Only after a `git commit` succeeds (its output contains the `[branch hash]` patt
 
 3. **Never reconstruct the metadata yourself.** Not `git rev-parse`, not `git log`, and above all not `git remote get-url`. This rule used to tell you to do exactly that, and it was wrong: a remote cloned with an embedded token (`https://oauth2:TOKEN@host/org/repo.git`) puts that token into `org_repo`, which is written into the note's `repo:` frontmatter and then synced to every device. `commit-meta.sh` strips userinfo before splitting the URL; a hand-rolled version does not. This is the same defect that got the plugin's old `commit-detect.sh` deleted.
 
-4. **Pick the target.** Default is `Projects/Development/<org>/<repo>/<date>.md`, where `<org>/<repo>` is the record's `org_repo` and `<repo>` alone is its `repo_name`. Two overrides:
+4. **Pick the target.** Default is `Projects/Development/<org>/<repo>/<date>.md`, where `<org>/<repo>` is the record's `org_repo` and `<repo>` alone is its `repo_name`. One override:
 
    - `awesomemotive/*` → `Awesome Motive/sessions/<date>-<repo>.md` — bare repo basename, **not** the `<org>/<repo>` form, or you create a stray `awesomemotive/` folder, which is the fragmentation this override exists to prevent.
-   - `altamira2/mtf-builder` → `Altamira/mtf-builder/commits/<date>-mtf-builder-commits.md`.
 
    **Route once.** The duplicate guard in step 6 only reads the target you pass it, so the same commit written to the default path on one turn and an override on another is captured twice, and both writes succeed silently.
 

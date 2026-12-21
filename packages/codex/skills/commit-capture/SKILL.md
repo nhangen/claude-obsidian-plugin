@@ -42,7 +42,6 @@ commit. Dormant plugin hooks do not produce a legacy capture record.
 
 4. Choose exactly one target relative to `vault_path`:
    - `awesomemotive/*` -> `Awesome Motive/sessions/<date>-<repo_name>.md`
-   - `altamira2/mtf-builder` -> `Altamira/mtf-builder/commits/<date>-mtf-builder-commits.md`
    - otherwise -> `Projects/Development/<org_repo>/<date>.md`
 5. Write 3-8 dense context bullets covering the goal, investigation, decisions, debugging when relevant, and loose ends. Use conversation context since the preceding commit, or since session start for the first commit.
 6. Put this section body in a temporary file:

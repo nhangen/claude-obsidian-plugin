@@ -38,7 +38,6 @@ client-side vault mount. Claude's watcher and unrelated skills are not installed
 3. If metadata resolution fails, report the error and stop. Never rebuild the record with `git rev-parse`, `git log`, or `git remote get-url`; the helper strips remote userinfo before it can reach a synced note.
 4. Route exactly once:
    - `awesomemotive/*` -> `Awesome Motive/sessions/<date>-<repo>.md`
-   - `altamira2/mtf-builder` -> `Altamira/mtf-builder/commits/<date>-mtf-builder-commits.md`
    - otherwise -> `Projects/Development/<org>/<repo>/<date>.md`
 5. Build 3-8 dense context bullets from the conversation and append through the skill's bundled `scripts/keeper` with `--skip-if-hash`.
 6. Report capture only after a zero exit. Distinguish an idempotent `append skipped` result from a new write, and report any non-zero keeper result as not captured.
