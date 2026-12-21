@@ -37,7 +37,7 @@ manifest = json.loads(pathlib.Path(sys.argv[1]).read_text())
 contract_bytes = pathlib.Path(sys.argv[2]).read_bytes()
 assert manifest["bundleVersion"] == 1
 assert manifest["mcpRemotePackage"] == "mcp-remote@0.14.3"
-assert manifest["pinnedServer"]["release"] == "mcp-v0.2.0"
+assert manifest["pinnedServer"]["release"] == "mcp-v0.3.0"
 assert manifest["pinnedServer"]["contractVersion"] == "0.3.0"
 assert len(manifest["pinnedServer"]["contractSha256"]) == 64
 assert hashlib.sha256(contract_bytes).hexdigest() == manifest["pinnedServer"]["contractSha256"]
@@ -520,8 +520,8 @@ with tempfile.TemporaryDirectory() as directory:
 PY
 
 grep -Fq 'plugin-free' "$bundle/README.md" || fail "README does not state client boundary"
-grep -Fq "The default pin is \`mcp-v0.2.0\`" "$bundle/README.md" || fail "README does not name the pinned release"
-grep -Fq "\`mcp-v0.2.0\` provides exact-target append" "$bundle/README.md" || fail "README capability wording does not match the pinned release"
+grep -Fq "The default pin is \`mcp-v0.3.0\`" "$bundle/README.md" || fail "README does not name the pinned release"
+grep -Fq "\`mcp-v0.3.0\` provides exact-target append" "$bundle/README.md" || fail "README capability wording does not match the pinned release"
 grep -Fq 'checks that the live server offers a compatible tool schema' "$bundle/README.md" || fail "README does not preserve the live capability gate"
 ! grep -R -E '/Users/|100\.[0-9]+\.|obsidian-mcp-read-token' "$bundle" >/dev/null || fail "packed bundle contains a personal path, endpoint, or credential service"
 

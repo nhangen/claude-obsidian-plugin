@@ -62,6 +62,11 @@ jobs:
       - name: Run all shell and MCP suites
         run: bash tests/run-all.sh
 
+      - name: Verify the client pin against the published release
+        # A release commit is tagged before the catalog can pin it.
+        if: github.ref_type != 'tag'
+        run: python3 scripts/verify-mcp-client-pin.py --published
+
   sync-packages:
     name: Publish synchronized marketplace packages
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
