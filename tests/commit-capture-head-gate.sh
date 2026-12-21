@@ -825,10 +825,15 @@ INODE_AFTER="$(ls -i "$KEY_FILE" | awk '{print $1}')"
 # hook records /private/var/... where $REPO says /var/....
 REPO_TOP="$(git -C "$REPO" rev-parse --show-toplevel)"
 grep -q "^root=${REPO_TOP}\$" "$KEY_FILE" || fail "the replaced snapshot does not describe this repo"$'\n'"$(cat "$KEY_FILE")"
-# The temp file is an implementation detail and must not survive as a snapshot.
-if ls -A "$SNAP_DIR" | grep -qv "^$(basename "$KEY_FILE")\$"; then
-  fail "a temp file was left in the snapshot dir: $(ls -A "$SNAP_DIR")"
-fi
+# An early grep -qv match can give ls SIGPIPE. With pipefail, the conditional
+# then skips the failure even though grep found an extra file.
+SNAP_ENTRIES="$(ls -A "$SNAP_DIR")"
+SNAP_EXTRA=0
+SNAP_KEY="$(basename "$KEY_FILE")"
+while IFS= read -r entry; do
+  [ "$entry" = "$SNAP_KEY" ] || SNAP_EXTRA=$((SNAP_EXTRA + 1))
+done <<< "$SNAP_ENTRIES"
+[ "$SNAP_EXTRA" -eq 0 ] || fail "a temp file was left in the snapshot dir: $SNAP_ENTRIES"
 
 # --- 24. files= on a root commit and on a merge ------------------------------
 # `HEAD~1..HEAD` failed outright on a root commit, so `files=` went out empty with
