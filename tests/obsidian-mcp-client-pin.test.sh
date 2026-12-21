@@ -3,6 +3,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 export PYTHONDONTWRITEBYTECODE=1
+# An inherited GIT_DIR would send the fixture's tags to the real repository.
+unset $(git rev-parse --local-env-vars)
 
 python3 "$ROOT/scripts/verify-mcp-client-pin.py"
 python3 - "$ROOT" <<'PY'
@@ -118,8 +120,13 @@ script = str(root / "scripts/verify-mcp-client-pin.py")
 scope = pin["main"].__globals__
 
 
-def git(repo, *args, **kwargs):
-    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, **kwargs).strip()
+identity = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
+            for field, value in (("NAME", "Fixture"), ("EMAIL", "fixture@example.com"))}
+isolated = {**os.environ, **identity, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=isolated).strip()
 
 
 def run_main(*args):
@@ -142,9 +149,7 @@ with tempfile.TemporaryDirectory() as directory:
 
     git(fixture, "init", "-q")
     tree = git(fixture, "write-tree")
-    identity = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER")
-                for field, value in (("NAME", "Fixture"), ("EMAIL", "fixture@example.com"))}
-    released = git(fixture, "commit-tree", tree, "-m", "release", env={**os.environ, **identity})
+    released = git(fixture, "commit-tree", tree, "-m", "release")
     current = changed("release", "tag", value="mcp-v1.0.0")
     current["release"]["sourceCommit"] = released
     originals = {name: scope[name] for name in ("ROOT", "verify_source", "verify_current", "verify_published")}
@@ -152,14 +157,21 @@ with tempfile.TemporaryDirectory() as directory:
         scope["ROOT"] = fixture
         check = pin["verify_current"]
         rejects("a pin whose release tag is not here", "git fetch --tags", lambda: check(current, "1.0.0"))
-        git(fixture, "tag", "mcp-v1.0.0", released)
+        git(fixture, "tag", "-a", "-m", "release", "mcp-v1.0.0", released)
         check(current, "1.0.0")
         check(current, "1.1.0")
         moved = copy.deepcopy(current)
         moved["release"]["sourceCommit"] = "0" * 40
         rejects("a release tag on another commit", "commit tagged mcp-v1.0.0", lambda: check(moved, "1.0.0"))
-        git(fixture, "tag", "mcp-v1.1.0", released)
-        rejects("a pin behind the released version", "still pins mcp-v1.0.0", lambda: check(current, "1.1.0"))
+        git(fixture, "tag", "mcp-vnext", released)
+        git(fixture, "tag", "mcp-v1.9.0", released)
+        git(fixture, "tag", "mcp-v1.10.0", released)
+        git(fixture, "update-ref", "refs/heads/mcp-v1.10.0", released)
+        check(current, "1.0.0")
+        check(current, "1.8.0")
+        for working in ("1.10.0", "1.11.0", "2.0.0"):
+            rejects(f"a stale pin at {working}", "mcp-v1.10.0 is released but the catalog still pins mcp-v1.0.0",
+                    lambda: check(current, working))
 
         package = fixture / scope["PACKAGE"]
         package.parent.mkdir(parents=True)

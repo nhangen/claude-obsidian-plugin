@@ -62,11 +62,15 @@ def verify_source(catalog: dict, working_version: str) -> None:
     expect("contract.contractVersion", contract["contractVersion"], json.loads(pinned)["contractVersion"])
 
 
+def order(tag: str) -> tuple:
+    return tuple(map(int, tag.removeprefix("mcp-v").split(".")))
+
+
 def verify_current(catalog: dict, working_version: str) -> None:
     release = catalog["release"]
-    tag, working_tag = release["tag"], f"mcp-v{working_version}"
+    tag = release["tag"]
     result = subprocess.run(
-        ["git", "-C", str(ROOT), "for-each-ref", "--format=%(refname:short) %(objectname) %(*objectname)", "refs/tags/mcp-v*"],
+        ["git", "-C", str(ROOT), "for-each-ref", "--format=%(refname:strip=2) %(objectname) %(*objectname)", "refs/tags/mcp-v*"],
         capture_output=True, text=True,
     )
     if result.returncode:
@@ -76,8 +80,11 @@ def verify_current(catalog: dict, working_version: str) -> None:
     if tag not in tags:
         fail(f"release tag {tag} is not in this clone; run git fetch --tags")
     expect(f"commit tagged {tag}", tags[tag], release["sourceCommit"])
-    if working_tag in tags and working_tag != tag:
-        fail(f"{working_tag} is released but the catalog still pins {tag}")
+    released = [name for name in tags if re.fullmatch(r"mcp-v\d+\.\d+\.\d+", name)]
+    # An older branch need not pin a release newer than its own version.
+    latest = max((name for name in released if order(name) <= order(f"mcp-v{working_version}")), key=order, default=tag)
+    if latest != tag:
+        fail(f"{latest} is released but the catalog still pins {tag}")
 
 
 def download(url: str) -> bytes:
