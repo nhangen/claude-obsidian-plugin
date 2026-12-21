@@ -25,6 +25,34 @@ _km_destination_resolves_under_vault() {
   [ "$leaf" = "$canonical/CEO" ] || return 1
 }
 
+# Escalation to CEO/inbox.md is conditional on the inbox existing, so that gate has to
+# classify the destination instead of just answering yes/no. `-f` alone reads a dangling
+# symlink as "absent" and skips the escalation with no message at all, while the state
+# write that follows still records the transition (#251) — so the clear->firing edge is
+# consumed and the next tick, which sees no transition, never escalates. A task that was
+# never published looks identical to one that was.
+# Returns 0 to escalate, 2 for a destination that exists but is not a usable file, 3 for
+# a symlinked one — the guard's territory, withheld like any other refusal — and 1 for an
+# inbox that is genuinely absent, the one legitimate no-escalation.
+_km_inbox_gate() {
+  local inbox="$1"
+  # -L before -f: a dangling symlink fails -f and would otherwise take the absent branch.
+  # Whether the link is broken does not matter to the guard — a dead link is refused as
+  # loudly as a live one, so the state above the append is withheld and the transition
+  # stays refirable rather than being consumed by a tick that published nothing.
+  if [ -L "$inbox" ]; then
+    _km_inbox_refuse "$inbox"
+    return 3
+  fi
+  [ -e "$inbox" ] || return 1
+  # Present but not a regular file: a directory, a device, a FIFO. The append would fail
+  # with a cause worth reporting, so report it rather than dropping the task.
+  [ -f "$inbox" ] || {
+    printf 'vaultkeeper: monitor inbox escalation failed; %s is not a regular file\n' "$inbox" >&2
+    return 2
+  }
+}
+
 _km_alerts_guarded() {
   local canonical="$1" resolved
   resolved="$(cd "$canonical/CEO/alerts" 2>/dev/null && pwd -P)" || {
@@ -36,12 +64,25 @@ _km_alerts_guarded() {
 
 # An empty pattern selects exact task matching for replay.
 _km_append_task_under_lock() {
-  local canonical="$1" inbox="$2" pattern="$3" item="$4"
+  local canonical="$1" inbox="$2" pattern="$3" item="$4" gate_rc=0 match_rc=0
   _km_destination_resolves_under_vault "$canonical" "$inbox" || return 3
-  if [ -n "$pattern" ]; then
-    grep -qE -- "$pattern" "$inbox" 2>/dev/null && return 0
-  else
-    grep -qFx -- "$item" "$inbox" 2>/dev/null && return 0
+  _km_inbox_gate "$inbox" || gate_rc=$?
+  # A queued task can recreate an absent inbox, but an existing non-file is unsafe to open.
+  [ "$gate_rc" -lt 2 ] || return "$gate_rc"
+  if [ "$gate_rc" -eq 0 ]; then
+    if [ -n "$pattern" ]; then
+      grep -qE -- "$pattern" "$inbox" 2>/dev/null || match_rc=$?
+    else
+      grep -qFx -- "$item" "$inbox" 2>/dev/null || match_rc=$?
+    fi
+    case "$match_rc" in
+      0) return 0 ;;
+      1) ;;
+      *)
+        printf 'vaultkeeper: monitor could not read inbox %s\n' "$inbox" >&2
+        return 2
+        ;;
+    esac
   fi
   printf '\n%s\n' "$item" >> "$inbox" || return 2
 }
@@ -49,8 +90,14 @@ _km_append_task_under_lock() {
 # Returns 1 for an append failure, 2 for a durable deferral, 3 for a refused
 # destination, and 4 when the inbox lock is unavailable and parking fails.
 _km_inbox_escalate() {
-  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc=0
+  local canonical="$1" pattern="$2" item="$3" inbox="$1/CEO/inbox.md" rc=0 gate_rc=0
   local KEEPER_LOCK_UNAVAILABLE=0
+  _km_inbox_gate "$inbox" || gate_rc=$?
+  case "$gate_rc" in
+    1) return 0 ;;
+    2) return 1 ;;
+    3) return 3 ;;
+  esac
   if ! _km_destination_resolves_under_vault "$canonical" "$inbox"; then
     _km_inbox_refuse "$inbox"
     return 3
@@ -90,14 +137,22 @@ _km_inbox_pending_add() {
 }
 
 _km_pending_add_locked() {
-  local file="$1" item="$2" contents="" tmp
+  local file="$1" item="$2" contents="" tmp match_rc=0
   _km_pending_file_readable "$file" || return 1
   if [ -f "$file" ]; then
     contents="$(cat "$file" && printf '.')" || return 1
     [[ "$contents" == *. ]] || return 1
     contents="${contents%.}"
     contents="${contents%$'\n'}"
-    grep -qFx -- "$item" <<<"$contents" && return 0
+    grep -qFx -- "$item" "$file" 2>/dev/null || match_rc=$?
+    case "$match_rc" in
+      0) return 0 ;;
+      1) ;;
+      *)
+        printf 'vaultkeeper: monitor could not check pending escalation queue %s\n' "$file" >&2
+        return 1
+        ;;
+    esac
   fi
   tmp="$(mktemp "${file}.XXXXXX")" || return 1
   if ! printf '%s%s\n' "${contents:+$contents$'\n'}" "$item" > "$tmp"; then
@@ -160,6 +215,12 @@ _km_pending_replay_locked() {
   rm -f "$file"
 }
 
+_km_discard_incomplete() {
+  local tmp="$1" target="$2"
+  printf 'vaultkeeper: monitor could not write %s\n' "$target" >&2
+  rm -f "$tmp" || :
+}
+
 _km_read_state_val() {
   local f="$1" k="$2"
   [ -f "$f" ] || return 1
@@ -177,11 +238,16 @@ _km_iso8601() {
 keeper_monitor_tick() {
   local vault="$1" cand="$2" host="${3:-$(hostname -s)}" scope="${4:-all}"
   local cache_dir state_file now now_iso rc=0 pending_file canonical="" refused_writes=0 pending=0 park_failed=0 erc
-  cache_dir="$(keeper_cache_dir "$vault")" || {
-    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2; return 0; }
+  # A failed vault hash leaves keeper_cache_dir returning the shared parent with a trailing slash.
+  if ! cache_dir="$(keeper_cache_dir "$vault")" || [ -z "${cache_dir##*/}" ]; then
+    printf 'vaultkeeper: monitor skipped: no cache dir\n' >&2
+    return 1
+  fi
+  if ! mkdir -p "$cache_dir"; then
+    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2
+    return 1
+  fi
   canonical="$(cd "$vault" 2>/dev/null && pwd -P)" || canonical=""
-  mkdir -p "$cache_dir" || {
-    printf 'vaultkeeper: monitor skipped: cannot create %s\n' "$cache_dir" >&2; return 0; }
   state_file="$cache_dir/monitor.state"
   # Preserve the existing monitor.state key while replay and enqueue share the canonical key.
   if [ -n "$canonical" ]; then
@@ -298,11 +364,12 @@ keeper_monitor_tick() {
     # Quarantine alert
     if [ "$q_transition" -eq 1 ] || [ "$new_q_status" = "firing" ]; then
       local q_alert_file="$vault/CEO/alerts/vaultkeeper-quarantine.md"
-      local q_tmp
-      q_tmp="$(mktemp "$vault/CEO/alerts/.qalert-XXXXXX" 2>/dev/null)" || q_tmp=""
-      if [ -n "$q_tmp" ]; then
-        {
-          cat <<EOF
+      local q_tmp f filename
+      if ! q_tmp="$(mktemp "$vault/CEO/alerts/.qalert-XXXXXX" 2>/dev/null)"; then
+        printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
+        rc=1
+      elif (
+        cat <<EOF || exit 1
 ---
 status: ${new_q_status}
 since: ${prev_q_since:-$now_iso}
@@ -315,22 +382,26 @@ host: ${host}
 <!-- alert: [[CEO/alerts/vaultkeeper-quarantine]] -->
 
 EOF
-          if [ "$cur_q_count" -gt 0 ]; then
-            printf 'Quarantined sync conflict copies awaiting resolution (%s):\n' "$cur_q_count"
-            while IFS= read -r f; do
-              [ -n "$f" ] || continue
-              printf '  - `%s`\n' "$(basename "$f" | LC_ALL=C tr -d '`[:cntrl:]')"
-            done <<<"$q_files"
-            printf '\nRun `scripts/vaultkeeper-resolve-quarantine.sh` to review, diff, or discard.\n'
-          else
-            printf 'Quarantine is clear (no conflicting note copies).\n'
-          fi
-        } > "$q_tmp"
+        if [ "$cur_q_count" -gt 0 ]; then
+          printf 'Quarantined sync conflict copies awaiting resolution (%s):\n' "$cur_q_count" || exit 1
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            filename="$(LC_ALL=C tr -d '`[:cntrl:]' <<<"${f##*/}")" || exit 1
+            printf '  - `%s`\n' "$filename" || exit 1
+          done <<<"$q_files"
+          printf '\nRun `scripts/vaultkeeper-resolve-quarantine.sh` to review, diff, or discard.\n' || exit 1
+        else
+          printf 'Quarantine is clear (no conflicting note copies).\n' || exit 1
+        fi
+      ) > "$q_tmp"; then
         keeper_swap_or_clean "$q_tmp" "$q_alert_file" || rc=1
+      else
+        _km_discard_incomplete "$q_tmp" "$q_alert_file"
+        rc=1
       fi
 
       # Escalate to inbox.md strictly on clear -> firing transition
-      if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
+      if [ "$q_transition" -eq 1 ] && [ "$new_q_status" = "firing" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Resolve [0-9]+ quarantined sync conflict' \
           "- [ ] Resolve ${cur_q_count} quarantined sync conflict(s) in .vaultkeeper-quarantine/ (run scripts/vaultkeeper-resolve-quarantine.sh)" \
           || {
@@ -349,10 +420,11 @@ EOF
     if [ "$scope" != "quarantine-only" ] && { [ "$gap_transition" -eq 1 ] || [ "$new_gap_status" = "firing" ]; }; then
       local gap_alert_file="$vault/CEO/alerts/vaultkeeper-gaps.md"
       local g_tmp
-      g_tmp="$(mktemp "$vault/CEO/alerts/.galert-XXXXXX" 2>/dev/null)" || g_tmp=""
-      if [ -n "$g_tmp" ]; then
-        {
-          cat <<EOF
+      if ! g_tmp="$(mktemp "$vault/CEO/alerts/.galert-XXXXXX" 2>/dev/null)"; then
+        printf 'vaultkeeper: monitor alert failed: cannot stage a temp file in %s\n' "$vault/CEO/alerts" >&2
+        rc=1
+      elif (
+        cat <<EOF || exit 1
 ---
 status: ${new_gap_status}
 since: ${prev_gap_since:-$now_iso}
@@ -368,17 +440,20 @@ Current gaps: ${cur_gap_count} (growth delta: +${gap_delta})
 Unfiled notes: ${cur_unfiled_count}
 
 EOF
-          if [ "$new_gap_status" = "firing" ]; then
-            printf 'Frontmatter gap count grew significantly. Run `scripts/vaultkeeper-backfill-frontmatter.sh` to backfill missing tags.\n'
-          else
-            printf 'Frontmatter gaps are stable or trending down.\n'
-          fi
-        } > "$g_tmp"
+        if [ "$new_gap_status" = "firing" ]; then
+          printf 'Frontmatter gap count grew significantly. Run `scripts/vaultkeeper-backfill-frontmatter.sh` to backfill missing tags.\n' || exit 1
+        else
+          printf 'Frontmatter gaps are stable or trending down.\n' || exit 1
+        fi
+      ) > "$g_tmp"; then
         keeper_swap_or_clean "$g_tmp" "$gap_alert_file" || rc=1
+      else
+        _km_discard_incomplete "$g_tmp" "$gap_alert_file"
+        rc=1
       fi
 
       # Escalate to inbox.md strictly on clear -> firing transition
-      if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ] && [ -f "$vault/CEO/inbox.md" ]; then
+      if [ "$gap_transition" -eq 1 ] && [ "$new_gap_status" = "firing" ]; then
         _km_inbox_escalate "$canonical" '^- \[ \] Frontmatter gaps grew' \
           "- [ ] Frontmatter gaps grew (+${gap_delta}, total ${cur_gap_count}) (run scripts/vaultkeeper-backfill-frontmatter.sh)" \
           || {
@@ -408,19 +483,25 @@ EOF
     return "$rc"
   fi
   local s_tmp
-  s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)" || {
-    printf 'vaultkeeper: monitor state not saved: cannot write %s\n' "$cache_dir" >&2; return 0; }
-  {
-    printf 'quarantine_status=%s\n' "$new_q_status"
-    printf 'quarantine_count=%s\n' "$cur_q_count"
-    printf 'quarantine_since=%s\n' "${prev_q_since}"
+  if ! s_tmp="$(mktemp "$cache_dir/.state-XXXXXX" 2>/dev/null)"; then
+    printf 'vaultkeeper: monitor state not saved: cannot write %s\n' "$cache_dir" >&2
+    return 1
+  fi
+  if (
+    printf 'quarantine_status=%s\n' "$new_q_status" || exit 1
+    printf 'quarantine_count=%s\n' "$cur_q_count" || exit 1
+    printf 'quarantine_since=%s\n' "$prev_q_since" || exit 1
     if [ "$scope" != "quarantine-only" ] || [ "$have_gap_state" -eq 1 ]; then
-      printf 'gap_status=%s\n' "$new_gap_status"
-      printf 'gap_count=%s\n' "$cur_gap_count"
-      printf 'gap_since=%s\n' "${prev_gap_since}"
+      printf 'gap_status=%s\n' "$new_gap_status" || exit 1
+      printf 'gap_count=%s\n' "$cur_gap_count" || exit 1
+      printf 'gap_since=%s\n' "$prev_gap_since" || exit 1
     fi
-    printf 'last_tick=%s\n' "$now"
-  } > "$s_tmp"
-  keeper_swap_or_clean "$s_tmp" "$state_file" || rc=1
+    printf 'last_tick=%s\n' "$now" || exit 1
+  ) > "$s_tmp"; then
+    keeper_swap_or_clean "$s_tmp" "$state_file" || rc=1
+  else
+    _km_discard_incomplete "$s_tmp" "$state_file"
+    rc=1
+  fi
   return "$rc"
 }

@@ -114,11 +114,12 @@ separate activation contract below. No client-side vault mount is required.
 Activation is once per canonical `CODEX_HOME`, not per workspace. The private
 record also recognizes physical home aliases, including case aliases on
 case-insensitive filesystems; ambiguous or corrupt inventory closes admission.
-The public runtime must advertise attached user-wide Codex capture, native turn identities,
-and the required recovery operations. Its new attached-profile capability was
-merged in public source `f511884950777179de8e5bc47a2a5dd2bca52b7c` and published in
-`client-v0.3.3`. Activation must refuse an unsupported runtime, not silently
-substitute an isolated profile.
+The public runtime must advertise attached user-wide Codex capture, native turn
+identities, and the required recovery operations. Its new attached-profile
+capability comes from the public source pinned by the packaged `client-v0.3.9`
+release pin
+(`packages/codex/skills/setup/scripts/client-v0.3.9.pin.json`). Activation must
+refuse an unsupported runtime, not silently substitute an isolated profile.
 
 An explicitly supplied release-metadata SHA-256 is the trust input. The plugin
 authenticates its vendored standalone verifier against the published 0.3.1

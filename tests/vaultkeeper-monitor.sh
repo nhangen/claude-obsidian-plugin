@@ -345,6 +345,7 @@ RC15=0; _km_inbox_escalate "$C16" '^- ' '- [ ] x' 2>/dev/null || RC15=$?
 [ ! -s "$C16/CEO/inbox.md" ] || fail "locked refusal fell through to an append"
 [ ! -e "$PENDING16" ] || fail "a refused destination was parked for replay"
 . "${ROOT_DIR}/scripts/lib/note-hash.sh"
+. "${ROOT_DIR}/scripts/lib/keeper-monitor.sh"
 
 # 16. A failed inbox append is not a refusal: the tick fails but still saves state
 # (#237 withholds state only for refused destinations)
@@ -538,5 +539,356 @@ for lock_kind in vault queue; do (
   keeper_monitor_tick "$vault" "" "test-host" || fail "replay failed after releasing the $lock_kind lock"
   grep -qxF -- '- [ ] parked while lock is busy' "$vault/CEO/inbox.md" || fail "task lost while $lock_kind lock was busy"
 ); done
+
+# 17. A dangling CEO/inbox.md symlink is a refusal, not an absent inbox (#251). The old
+# `-f "$vault/CEO/inbox.md"` gate read a broken link as "no inbox" and skipped the
+# escalation with nothing logged, while the state write still recorded the transition —
+# so the clear->firing edge was consumed and the next tick, seeing no transition, never
+# escalated. The task was silently lost. A refusal must instead withhold state, exactly
+# as a live symlink does (#237), so the transition stays refirable.
+V17="$TMP/vault17"; mkdir -p "$V17/.vaultkeeper-quarantine" "$V17/CEO/alerts"
+OUT17="$TMP/outside17"
+ln -s "$OUT17" "$V17/CEO/inbox.md"
+echo c > "$V17/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+ERR17="$(keeper_monitor_tick "$V17" "" "test-host" 2>&1 >/dev/null)" \
+  && fail "dangling inbox symlink reported success"
+[ ! -e "$OUT17" ] || fail "dangling inbox symlink created its target"
+grep -qF "is a symlink or does not resolve to itself" <<<"$ERR17" \
+  || fail "dangling inbox symlink was silent; got: $ERR17"
+[ ! -f "$(keeper_cache_dir "$V17")/monitor.state" ] \
+  || fail "state saved after a refused inbox; the transition would be eaten"
+[ -f "$V17/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "refused inbox suppressed the quarantine alert itself"
+
+# 17b. Once the link is repaired the withheld transition must still escalate, which is the
+# point of withholding state: the incident is published late rather than never.
+rm -f "$V17/CEO/inbox.md"; touch "$V17/CEO/inbox.md"
+keeper_monitor_tick "$V17" "" "test-host" || fail "repaired-inbox tick failed"
+grep -q "Resolve" "$V17/CEO/inbox.md" || fail "refused transition never refired after repair"
+
+# 18. Fail each mktemp independently so another failed write cannot hide a quiet skip.
+for kind in qalert galert state; do (
+  vault="$TMP/vault18-$kind"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  keeper_monitor_tick "$vault" "" "test-host"
+  candidates=""
+  case "$kind" in
+    qalert) touch "$vault/.vaultkeeper-quarantine/conflict.md" ;;
+    galert) candidates="$CAND_GAPS" ;;
+  esac
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  cp "$state" "$vault/before.state"
+  mktemp() {
+    case "$1" in
+      */."$kind"-XXXXXX) return 1 ;;
+    esac
+    command mktemp "$@"
+  }
+  err="$(keeper_monitor_tick "$vault" "$candidates" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind staging failure reported success"
+  [ -z "$(ls -A "$vault/CEO/alerts")" ] || fail "$kind staging failure left an alert or temp"
+  case "$kind" in
+    qalert)
+      grep -qF "cannot stage a temp file" <<<"$err" || fail "quarantine staging failure was silent"
+      grep -qx 'quarantine_status=firing' "$state" || fail "quarantine staging failure suppressed state"
+      ;;
+    galert)
+      grep -qF "cannot stage a temp file" <<<"$err" || fail "gaps staging failure was silent"
+      grep -qx 'gap_status=firing' "$state" || fail "gaps staging failure suppressed state"
+      grep -qx 'quarantine_status=clear' "$state" || fail "gap-only fixture triggered quarantine"
+      ;;
+    state)
+      grep -qF "monitor state not saved" <<<"$err" || fail "state staging failure was silent"
+      cmp -s "$state" "$vault/before.state" || fail "state staging failure replaced prior state"
+      ;;
+  esac
+); done
+
+# 19. An inbox that exists but is not a regular file is named and failed, not skipped.
+# The old `[ -f ... ]` gate was false for a directory, so the escalation vanished with no
+# message and the transition was consumed. The fixture must make CEO/inbox.md itself a
+# non-regular file: a directory named CEO/inbox never makes the .md path exist at all,
+# which is arm 20's shape.
+V19="$TMP/vault19"; mkdir -p "$V19/.vaultkeeper-quarantine" "$V19/CEO/alerts" "$V19/CEO"
+echo c > "$V19/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+mkdir "$V19/CEO/inbox.md"
+# The quarantine file drives a clear -> firing transition, which is the only thing that
+# reaches an escalation site; CEO/alerts must exist because those sites live inside the
+# alerts block.
+ERR19="$(keeper_monitor_tick "$V19" "" "test-host" 2>&1 >/dev/null)" \
+  && fail "non-file inbox reported success"
+grep -qF "is not a regular file" <<<"$ERR19" || fail "non-file inbox was silent; got: $ERR19"
+! grep -qF "alert destinations refused" <<<"$ERR19" \
+  || fail "a non-file inbox reported as a refusal; got: $ERR19"
+[ -f "$V19/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "a non-file inbox suppressed the alert that does not depend on it"
+# A failure, not a refusal: the state is still written so the incident is not refired as
+# fresh every tick, unlike the symlink refusal above.
+[ -f "$(keeper_cache_dir "$V19")/monitor.state" ] || fail "state withheld for a non-file inbox"
+
+# 20. The one legitimate skip: an absent inbox escalates nothing and says nothing, so the
+# control for arms 17-19 stays quiet. Driven by a quarantine transition, the same shape
+# those arms use, so the only difference between them is the inbox.
+V20="$TMP/vault20"; mkdir -p "$V20/.vaultkeeper-quarantine" "$V20/CEO/alerts" "$V20/CEO"
+echo c > "$V20/.vaultkeeper-quarantine/1700000000-Pending.sync-conflict-20261010-010101-MBP.md"
+OUT20="$(keeper_monitor_tick "$V20" "" "test-host" 2>&1)" \
+  || fail "absent inbox must not fail the tick"
+[ -z "$OUT20" ] || fail "absent inbox produced output: $OUT20"
+[ -f "$V20/CEO/alerts/vaultkeeper-quarantine.md" ] \
+  || fail "absent inbox suppressed the alert that does not depend on it"
+[ -f "$(keeper_cache_dir "$V20")/monitor.state" ] || fail "absent inbox withheld state"
+
+# 21. A failed quarantine append still allows an independent gaps escalation.
+(
+  vault="$TMP/vault21"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  touch "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  lock_calls=0
+  keeper_with_lock() {
+    lock_calls=$((lock_calls + 1))
+    [ "$lock_calls" -ne 1 ] || return 2
+    shift
+    "$@"
+  }
+  rc=0
+  keeper_monitor_tick "$vault" "$CAND_GAPS" "test-host" || rc=$?
+  [ "$rc" -ne 0 ] || fail "quarantine append failure reported success"
+  [ "$lock_calls" -eq 2 ] || fail "quarantine append failure skipped the gaps lock"
+  grep -qF 'Frontmatter gaps grew' "$vault/CEO/inbox.md" || fail "quarantine append failure suppressed gaps escalation"
+  ! grep -qF 'Resolve' "$vault/CEO/inbox.md" || fail "failed quarantine append reached the inbox"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  grep -qx 'quarantine_status=firing' "$state" || fail "failed quarantine append suppressed quarantine state"
+  grep -qx 'gap_status=firing' "$state" || fail "failed quarantine append suppressed gaps state"
+)
+
+# 22. A producer that writes partial content and then fails cannot replace a complete file.
+for kind in quarantine-header quarantine-body gaps-header gaps-body state-early state-late; do (
+  vault="$TMP/vault22-$kind"
+  alerts="$vault/CEO/alerts"
+  mkdir -p "$alerts" "$vault/.vaultkeeper-quarantine"
+  keeper_monitor_tick "$vault" "" "test-host"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  candidates=""
+  case "$kind" in
+    quarantine-*)
+      touch "$vault/.vaultkeeper-quarantine/conflict.md"
+      target="$alerts/vaultkeeper-quarantine.md"
+      ;;
+    gaps-*)
+      candidates="$CAND_GAPS"
+      target="$alerts/vaultkeeper-gaps.md"
+      ;;
+    state-*) target="$state" ;;
+  esac
+  [ "$target" = "$state" ] || printf 'previous alert\n' > "$target"
+  cp "$target" "$vault/before"
+  cat() {
+    if [ "$#" -eq 0 ] && [[ "$kind" == *-header ]]; then
+      builtin printf 'partial header\n'
+      return 1
+    fi
+    command cat "$@"
+  }
+  printf() {
+    case "$kind:$1" in
+      'quarantine-body:Quarantined sync conflict copies'*|'gaps-body:Frontmatter gap count grew'*|'state-early:quarantine_count='*|'state-late:last_tick='*)
+        builtin printf 'partial output\n'
+        return 1
+        ;;
+    esac
+    builtin printf "$@"
+  }
+  err="$(keeper_monitor_tick "$vault" "$candidates" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind output failure reported success"
+  grep -qF "could not write $target" <<<"$err" || fail "$kind output failure was silent: $err"
+  cmp -s "$target" "$vault/before" || fail "$kind output failure replaced prior contents"
+  [ -z "$(find "$alerts" "$(dirname "$state")" -name '.*-??????' -print)" ] \
+    || fail "$kind output failure leaked staging files"
+  case "$kind" in
+    quarantine-*) grep -qx 'quarantine_status=firing' "$state" || fail "$kind failure suppressed quarantine state" ;;
+    gaps-*) grep -qx 'gap_status=firing' "$state" || fail "$kind failure suppressed gaps state" ;;
+  esac
+); done
+
+# 23. Cache setup failures must report a failed tick before any alert or state write.
+for kind in lookup vault-id mkdir; do (
+  export XDG_CACHE_HOME="$TMP/cache23-$kind"
+  vault="$TMP/vault23-$kind"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  cache="$(keeper_cache_dir "$vault")"
+  case "$kind" in
+    lookup)
+      keeper_cache_dir() { printf '%s\n' "$cache"; return 1; }
+      expected="no cache dir"
+      ;;
+    vault-id)
+      keeper_vault_id() { return 1; }
+      expected="no cache dir"
+      ;;
+    mkdir)
+      mkdir -p "$(dirname "$cache")"
+      touch "$cache"
+      expected="cannot create"
+      ;;
+  esac
+  err="$(keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null)" \
+    && fail "$kind cache failure reported success"
+  grep -qF "$expected" <<<"$err" || fail "$kind cache failure was silent: $err"
+  [ -z "$(ls -A "$vault/CEO/alerts")" ] || fail "$kind cache failure created an alert"
+  if [ "$kind" = mkdir ]; then
+    [ -f "$cache" ] || fail "cache setup replaced the blocking file"
+  else
+    [ ! -e "$XDG_CACHE_HOME" ] || fail "$kind cache failure created a cache directory"
+  fi
+); done
+
+# A durable deferral preserves the task even when staging its alert fails.
+(
+  vault="$TMP/staging-and-deferral"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  : > "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  cp "$state" "$vault/before.state"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  held="$(keeper_lock_acquire "$canonical")" || fail "could not hold vault lock"
+  rc=0
+  err="$(
+    mktemp() {
+      [[ "$1" != */.qalert-XXXXXX ]] || return 1
+      command mktemp "$@"
+    }
+    KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null
+  )" || rc=$?
+  keeper_lock_release "$held"
+  [ "$rc" -ne 0 ] || fail "durable deferral masked alert staging failure"
+  grep -qF 'cannot stage a temp file' <<<"$err" || fail "alert staging failure was silent"
+  grep -qF 'deferring escalation' <<<"$err" || fail "staging failure prevented durable deferral"
+  [ ! -s "$vault/CEO/inbox.md" ] || fail "first tick appended without the vault lock"
+  cmp -s "$state" "$vault/before.state" || fail "deferred tick acknowledged the transition"
+  queue="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  grep -qF 'Resolve 1 quarantined' "$queue" || fail "failed alert staging lost the queued task"
+  rm "$vault/.vaultkeeper-quarantine/conflict.md"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "queued task did not replay after staging failure"
+  [ "$(grep -cF 'Resolve 1 quarantined' "$vault/CEO/inbox.md")" -eq 1 ] || fail "queued task was lost or duplicated"
+  [ ! -e "$queue" ] || fail "delivered task stayed queued"
+)
+
+# A queued task keeps the same non-file destination guard as a fresh escalation.
+(
+  vault="$TMP/queued-non-file"
+  mkdir -p "$vault/CEO/alerts" "$vault/CEO/inbox.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  queue="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  _km_inbox_pending_add "$canonical" '- [ ] pending while inbox is unavailable'
+  err="$(keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null)" && fail "queued replay with non-file inbox reported success"
+  grep -qF 'is not a regular file' <<<"$err" || fail "queued replay did not diagnose unsafe inbox"
+  grep -qxF -- '- [ ] pending while inbox is unavailable' "$queue" || fail "unsafe inbox consumed a queued task"
+  rmdir "$vault/CEO/inbox.md"
+  : > "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "queued replay failed for a restored inbox"
+  grep -qxF -- '- [ ] pending while inbox is unavailable' "$vault/CEO/inbox.md" || fail "queued task was lost after inbox repair"
+  [ ! -e "$queue" ] || fail "delivered replay stayed queued"
+)
+
+# A failed inbox lookup must not be confused with a lookup that found no matching task.
+for delivery in replay fresh missing; do (
+  vault="$TMP/inbox-read-$delivery"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  canonical="$(cd "$vault" && pwd -P)"
+  inbox="$canonical/CEO/inbox.md"
+  queue="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  item='- [ ] Resolve 1 quarantined sync conflicts from this fixture'
+  if [ "$delivery" != missing ]; then
+    printf '%s\n' "$item" > "$inbox"
+    cp "$inbox" "$vault/before-inbox"
+  fi
+  if [ "$delivery" = fresh ]; then
+    touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  else
+    _km_inbox_pending_add "$canonical" "$item"
+    cp "$queue" "$vault/before-queue"
+  fi
+  (
+    grep() {
+      if [ "${!#}" = "$inbox" ]; then
+        : > "$vault/grep-called"
+        return 2
+      fi
+      command grep "$@"
+    }
+    rc=0
+    err="$(keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null)" || rc=$?
+    if [ "$delivery" = missing ]; then
+      [ "$rc" -eq 0 ] || fail "missing inbox could not be recreated: $err"
+      [ ! -e "$vault/grep-called" ] || fail "missing inbox was passed to grep"
+    else
+      [ "$rc" -ne 0 ] || fail "$delivery read failure reported success"
+      [ -e "$vault/grep-called" ] || fail "$delivery fixture did not reach the inbox read"
+      command grep -qF 'could not read inbox' <<<"$err" || fail "$delivery read failure was not diagnosed: $err"
+    fi
+  )
+  case "$delivery" in
+    replay)
+      cmp -s "$inbox" "$vault/before-inbox" || fail "failed replay changed the inbox"
+      cmp -s "$queue" "$vault/before-queue" || fail "failed replay drained or modified the queue"
+      keeper_monitor_tick "$vault" "" "test-host" || fail "replay failed after reads resumed"
+      cmp -s "$inbox" "$vault/before-inbox" || fail "recovered replay duplicated a delivered task"
+      [ ! -e "$queue" ] || fail "recovered replay did not drain the queue"
+      ;;
+    fresh)
+      cmp -s "$inbox" "$vault/before-inbox" || fail "failed fresh escalation changed the inbox"
+      [ ! -e "$queue" ] || fail "an inbox read failure was misreported as lock deferral"
+      grep -qx 'quarantine_status=firing' "$(keeper_cache_dir "$vault")/monitor.state" \
+        || fail "fresh delivery failure changed the existing state handling"
+      ;;
+    missing)
+      [ "$(grep -cFx -- "$item" "$inbox")" -eq 1 ] || fail "recreated inbox lost or duplicated the queued task"
+      [ ! -e "$queue" ] || fail "queue was retained after recreating the inbox"
+      ;;
+  esac
+); done
+
+# A failed match lookup while parking against an existing queue is an error.
+(
+  vault="$TMP/queue-grep-error"
+  mkdir -p "$vault/CEO/alerts" "$vault/.vaultkeeper-quarantine"
+  : > "$vault/CEO/inbox.md"
+  keeper_monitor_tick "$vault" "" "test-host"
+  state="$(keeper_cache_dir "$vault")/monitor.state"
+  cp "$state" "$vault/before.state"
+  touch "$vault/.vaultkeeper-quarantine/conflict.md"
+  canonical="$(cd "$vault" && pwd -P)"
+  queue="$(_km_pending_file "$(keeper_cache_dir "$canonical")")"
+  _km_inbox_pending_add "$canonical" '- [ ] already parked'
+  cp "$queue" "$vault/before-queue"
+  held="$(keeper_lock_acquire "$canonical")" || fail "could not hold vault lock"
+  rc=0
+  err="$(
+    grep() {
+      if [ "${1:-}" = -qFx ] && [[ "${3:-}" == '- [ ] Resolve 1 quarantined'* ]]; then
+        : > "$vault/grep-called"
+        return 2
+      fi
+      command grep "$@"
+    }
+    KEEPER_LOCK_TIMEOUT_SECONDS=0 keeper_monitor_tick "$vault" "" "test-host" 2>&1 >/dev/null
+  )" || rc=$?
+  keeper_lock_release "$held"
+  [ -e "$vault/grep-called" ] || fail "fixture did not reach queue lookup"
+  [ "$rc" -ne 0 ] || fail "failed queue lookup reported a successful deferral"
+  grep -qF 'could not check pending escalation queue' <<<"$err" || fail "failed queue lookup was not diagnosed"
+  cmp -s "$queue" "$vault/before-queue" || fail "failed queue lookup changed the queue"
+  cmp -s "$state" "$vault/before.state" || fail "failed queue lookup acknowledged the transition"
+  [ ! -s "$vault/CEO/inbox.md" ] || fail "failed queue lookup wrote without the vault lock"
+  keeper_monitor_tick "$vault" "" "test-host" || fail "retry after queue lookup failed"
+  [ "$(grep -cFx -- '- [ ] already parked' "$vault/CEO/inbox.md")" -eq 1 ] || fail "retry lost or duplicated the parked task"
+  [ "$(grep -cF 'Resolve 1 quarantined' "$vault/CEO/inbox.md")" -eq 1 ] || fail "retry lost or duplicated the new task"
+  [ ! -e "$queue" ] || fail "recovered replay did not drain the queue"
+)
 
 echo "PASS: vaultkeeper-monitor"
