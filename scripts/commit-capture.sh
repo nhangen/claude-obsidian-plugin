@@ -739,10 +739,6 @@ for SHA_ONE in $SHAS; do
     ONE_FILES="$(scrub_field "$(cc_files_for "$SHA_ONE")")"
   fi
   COMMIT_TARGET="Projects/Development/$ORG_REPO/$TODAY.md"
-  case "$ORG_REPO" in
-    altamira2/mtf-builder|altamira2_mtf-builder|local/mtf-builder)
-      COMMIT_TARGET="Altamira/mtf-builder/commits/$TODAY-mtf-builder-commits.md" ;;
-  esac
   if ! python3 "$SCRIPT_DIR/lib/capture-owner.py" record-commit \
       --commit "$ONE_HASH" --vault "$VAULT_PATH" --target "$COMMIT_TARGET"; then
     say "not captured: could not retain pending commit evidence"

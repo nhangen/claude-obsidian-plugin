@@ -112,7 +112,7 @@ payload() {
 }
 
 REAL="$WORK/real"
-mkrepo "$REAL" "https://gitlab.com/altamira2/mtf-builder.git"
+mkrepo "$REAL" "https://gitlab.com/example-org/example-repo.git"
 
 # --- 1. a quoted path before `commit` must not kill the gate -----------------
 # The payload is JSON, so every `"` arrives as `\"`. Truncating the command at
@@ -250,14 +250,14 @@ mkrepo "$OTHER" "git@github.com:someoneelse/OTHER.git" "other commit"
 # payload cwd wins over the hook's own cwd
 OUT="$(run_from "$OTHER" "$(payload 'git commit -q -m x' "$REAL")")"
 case "$OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "payload cwd ignored; hook read its own cwd"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 
 # an absolute `cd` in the command wins over the payload cwd
 OUT="$(run_from "$WORK" "$(payload "cd $REAL && git commit -q -m x" "$OTHER")")"
 case "$OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "absolute cd target ignored"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 
@@ -266,18 +266,18 @@ esac
 # message and org_repo, and would have filed the note under someoneelse/DECOY.
 mkdir -p "$WORK/decoyhome"
 mkrepo "$WORK/decoyhome/nested" "git@github.com:someoneelse/DECOY.git" "DECOY COMMIT"
-mkrepo "$REAL/nested" "https://gitlab.com/altamira2/nested.git" "real nested commit"
+mkrepo "$REAL/nested" "https://gitlab.com/example-org/nested.git" "real nested commit"
 OUT="$(run_from "$WORK/decoyhome" "$(payload 'cd nested && git commit -q -m x' "$REAL")")"
 case "$OUT" in
   *"org_repo=someoneelse/DECOY"*) fail "relative cd resolved against the hook's cwd and captured the wrong repository"$'\n'"got: $OUT" ;;
-  *"org_repo=altamira2/nested"*) : ;;
+  *"org_repo=example-org/nested"*) : ;;
   *) fail "relative cd did not resolve against the payload cwd"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 
 # `git -C <dir>` is where git actually ran
 OUT="$(run_from "$OTHER" "$(payload "git -C \"$REAL\" commit -q -m x" "$OTHER")")"
 case "$OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "git -C <dir> was not honored by repo resolution"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 
@@ -285,7 +285,7 @@ esac
 mkdir -p "$WORK/plain"
 OUT="$(run_from "$REAL" "$(payload "cd $WORK/plain && git commit -q -m x" "$REAL")")"
 case "$OUT" in
-  *"org_repo=altamira2/mtf-builder"*) : ;;
+  *"org_repo=example-org/example-repo"*) : ;;
   *) fail "cd to a non-repo was accepted instead of falling back"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
 
