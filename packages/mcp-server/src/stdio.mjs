@@ -1049,7 +1049,7 @@ const safeText = (max) => z.string().max(max).regex(/^[^\u0000-\u001F\u007F]*$/)
 const noteTitle = z.string().trim().min(1).max(240).regex(/^[^\/\\\u0000-\u001F\u007F]*$/);
 const safeFolder = z.string().trim().min(1).max(1024).regex(/^(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+(?:\/(?!\.{1,2}(?:\/|$))[^\\/\u0000-\u001F\u007F]+)*$/);
 // The keeper drops anything outside a-z0-9-, so a tag needs a letter or digit to survive.
-const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007F]*[A-Za-z0-9][^,\[\]\u0000-\u001F\u007F]*$/);
+const tagText = z.string().max(100).regex(/^[^,\[\]\u0000-\u001F\u007FA-Za-z0-9]*[A-Za-z0-9][^,\[\]\u0000-\u001F\u007F]*$/);
 const keeperSaveInput = z.strictObject({
   title: safeText(240).trim().min(1).refine((value) => Boolean(normalizedKeeperSaveTarget(value, "Inbox")), "title must be a note name without path separators"),
   body: z.string().min(1).max(65536),

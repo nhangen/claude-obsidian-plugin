@@ -365,10 +365,12 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
     ["usable-then-unusable", ["ok", "!!!"]],
     ["too-many", Array(21).fill("a"), /^tags: Too big/],
     ["too-long", "a".repeat(101), /^tags: Too big/],
+    // The length limit does not stop the pattern from running, so it must stay linear.
+    ["oversized-then-comma", `${"a".repeat(200000)},`, /^tags: Too big/],
   ];
   const inbox = join(vaultPath, "Inbox");
   for (const [index, [label, tag, detail = /^tags: Invalid string/]] of invalidTags.entries()) {
-    await t.test(`rejects tags: ${label}`, async () => {
+    await t.test(`rejects tags: ${label}`, { timeout: 5000 }, async () => {
       const inboxBefore = (await readdir(inbox)).sort();
       const id = index + 10;
       const requestId = `request-bad-${label}`;
