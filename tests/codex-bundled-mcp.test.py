@@ -528,6 +528,52 @@ class LoaderTest(unittest.TestCase):
                         current.symlink_to("releases/" + bundle.name)
                 self.assert_unchanged_capture()
 
+    def test_unpinned_current_release_names_the_runtime_bootstrap(self):
+        self.runtime()
+        self.configure("--apply")
+        record = self.codex_home / "obsidian-connection.json"
+        original_record = record.read_bytes()
+        original_slot = (self.prefix / "current").readlink()
+        pin_path = self.package / "skills/setup/scripts/client-v0.3.9.pin.json"
+        original = pin_path.read_bytes()
+        pin = json.loads(original)
+        pin["releaseId"] = "f" * 64
+        pin_path.write_text(json.dumps(pin))
+        try:
+            read = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(self.package / "scripts/connection.py"),
+                    "read",
+                ],
+                env=self.env,
+                cwd=self.home,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            setup = self.configure("--apply", expected=64)
+            for command, result in (("read", read), ("setup --apply", setup)):
+                with self.subTest(command=command):
+                    self.assertEqual(result.returncode, 64, result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(
+                        "installed runtime does not match the packaged release pin",
+                        result.stderr,
+                    )
+                    self.assertIn(
+                        'python3 -I -B "<installed-plugin>/skills/setup/scripts/bootstrap-runtime.py" '
+                        '--prefix "<configured-runtime-prefix>" --apply',
+                        result.stderr,
+                    )
+            self.assertEqual(record.read_bytes(), original_record)
+            self.assertEqual((self.prefix / "current").readlink(), original_slot)
+        finally:
+            pin_path.write_bytes(original)
+        self.configure("--apply")
+
     def test_verifier_and_release_pin_tampering_is_refused(self):
         self.runtime()
         self.configure("--apply")
