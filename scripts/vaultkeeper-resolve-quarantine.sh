@@ -173,8 +173,38 @@ cmd_list() {
     return 0
   fi
   [ "$dir_rc" -eq 0 ] || return 1
-  local files
-  files="$(find "$q_dir" -maxdepth 1 -type f ! -name '.*' 2>/dev/null | sort)"
+  # Some find failures appear only on stderr.
+  local files find_err err_file rc=0
+  if ! err_file="$(mktemp "${TMPDIR:-/tmp}/vaultkeeper-list-XXXXXX")"; then
+    printf 'error: could not stage quarantine diagnostics\n' >&2
+    return 1
+  fi
+  files="$(find "$q_dir" -maxdepth 1 -type f ! -name '.*' 2>"$err_file" | sort && printf '.')" || rc=$?
+  if [[ "$files" == *. ]]; then
+    files="${files%.}"
+    files="${files%$'\n'}"
+  else
+    rc=1
+  fi
+  if find_err="$(cat "$err_file" && printf '.')" && [[ "$find_err" == *. ]]; then
+    find_err="${find_err%.}"
+    find_err="${find_err%$'\n'}"
+  else
+    printf 'error: could not read quarantine diagnostics %s\n' "$err_file" >&2
+    find_err=""
+    rc=1
+  fi
+  if ! rm -f -- "$err_file"; then
+    printf 'error: could not remove quarantine diagnostics %s\n' "$err_file" >&2
+    rc=1
+  fi
+  if [ "$rc" -ne 0 ] || [ -n "$find_err" ]; then
+    if [ -n "$find_err" ]; then
+      printf '%s\n' "$find_err" >&2
+    fi
+    printf 'error: could not read quarantine directory %s\n' "$q_dir" >&2
+    return 1
+  fi
   if [ -z "$files" ]; then
     printf 'Quarantine is empty.\n'
     return 0
@@ -186,7 +216,10 @@ cmd_list() {
     [ -n "$f" ] || continue
     local b sz
     b="$(basename "$f")"
-    sz="$(wc -c < "$f" | tr -d ' ')"
+    if ! sz="$(wc -c < "$f" | tr -d '[:space:]')" || [[ ! "$sz" =~ ^[0-9]+$ ]]; then
+      printf 'error: could not read size of %s\n' "$f" >&2
+      return 1
+    fi
     printf '  - %s (%s bytes)\n' "$b" "$sz"
   done <<<"$files"
 }
@@ -210,11 +243,23 @@ cmd_diff() {
   diff -u "$live" "$q_file" || [ $? -eq 1 ]
 }
 
+# Every caller reports success right after removing a quarantine copy, so the
+# removal has to be checked: `rm -f` returns 0 for a file that is not there, but
+# still fails on a read-only mount or a permission error, and the copy would stay
+# behind while the operator is told it went away. (#248)
+_remove_quarantine_copy() {
+  local q_file="$1"
+  rm -f -- "$q_file" || {
+    printf 'error: could not remove %s\n' "$q_file" >&2
+    return 1
+  }
+}
+
 _discard_locked() {
   local vault="$1" target="$2"
   local q_file
   q_file="$(_validate_quarantine_file "$vault" "$target")" || return 1
-  rm -f "$q_file"
+  _remove_quarantine_copy "$q_file" || return 1
   printf 'Discarded %s\n' "$(basename "$q_file")"
 }
 
@@ -223,25 +268,63 @@ cmd_discard() {
   keeper_with_lock "$vault" _discard_locked "$vault" "$target"
 }
 
+_read_pending_input() (
+  local vault="$1" q_file="$2" input
+  input="$(mktemp "$vault/.Pending-input-XXXXXX")" || return 1
+  trap 'rm -f -- "$input" || exit 1' EXIT
+  # Check the same private copy whose bytes will enter Bash, which drops NUL bytes.
+  cat "$q_file" > "$input" || return 1
+  if ! LC_ALL=C od -An -v -t x1 "$input" | awk '
+    { for (i = 1; i <= NF; i++) if ($i == "00") found = 1 }
+    END { exit found ? 1 : 0 }
+  '; then
+    printf 'error: could not verify the Pending quarantine copy is NUL-free\n' >&2
+    return 1
+  fi
+  cat "$input" && printf '.'
+)
+
 # Runs under keeper_with_lock, same as the tick's Pending.md writer, so a merge cannot
 # race a tick's swap. Sets MERGE_ADDED and MERGE_SKIPPED for the caller.
 _merge_pending_locked() {
-  local vault="$1" q_file="$2" pending="$1/Pending.md" tmp line payload
+  local vault="$1" q_file="$2" pending="$1/Pending.md" tmp contents line payload last_byte
+  local -a dedup_status
   [ ! -L "$pending" ] || { printf 'error: refusing symlink %s\n' "$pending" >&2; return 1; }
+  # A completion marker distinguishes valid empty input from a failed Bash substitution.
+  contents="$(_read_pending_input "$vault" "$q_file")" || return 1
+  [[ "$contents" == *. ]] || return 1
+  contents="${contents%.}"
   tmp="$(mktemp "$vault/.Pending-XXXXXX")" || return 1
   if [ -f "$pending" ]; then
     cp "$pending" "$tmp" || { rm -f "$tmp"; return 1; }
-    if [ -s "$tmp" ] && [ -n "$(tail -c 1 "$tmp")" ]; then
-      printf '\n' >> "$tmp" || { rm -f "$tmp"; return 1; }
+    if [ -s "$tmp" ]; then
+      last_byte="$(tail -c 1 "$tmp" && printf '.')" || { rm -f "$tmp"; return 1; }
+      [[ "$last_byte" == *. ]] || { rm -f "$tmp"; return 1; }
+      if [ "$last_byte" != $'\n.' ]; then
+        printf '\n' >> "$tmp" || { rm -f "$tmp"; return 1; }
+      fi
     fi
   fi
-  while IFS= read -r line || [ -n "$line" ]; do
+  while [ -n "$contents" ]; do
+    line="${contents%%$'\n'*}"
+    if [ "$line" = "$contents" ]; then
+      contents=""
+    else
+      contents="${contents#*$'\n'}"
+    fi
     [ -n "$line" ] || continue
     case "$line" in
       "- ["*"] "*)
         payload="${line#- \[[^]]*\] }"
-        if sed -n 's/^- \[[^]]*\] //p' "$tmp" | grep -qxF -- "$payload"; then
+        # Drain the pipe so an early match does not make sed fail with SIGPIPE.
+        if sed -n 's/^- \[[^]]*\] //p' "$tmp" | grep -xF -- "$payload" >/dev/null; then
           continue
+        else
+          dedup_status=("${PIPESTATUS[@]}")
+          if [ "${dedup_status[0]}" -ne 0 ] || [ "${dedup_status[1]}" -ne 1 ]; then
+            rm -f "$tmp"
+            return 1
+          fi
         fi
         printf '%s\n' "$line" >> "$tmp" || { rm -f "$tmp"; return 1; }
         MERGE_ADDED=$(( MERGE_ADDED + 1 ))
@@ -253,10 +336,10 @@ _merge_pending_locked() {
         MERGE_SKIPPED="${MERGE_SKIPPED}${MERGE_SKIPPED:+$'\n'}  ${line}"
         ;;
     esac
-  done < "$q_file"
+  done
   if [ "$MERGE_ADDED" -eq 0 ]; then
     rm -f "$tmp"
-    return 0
+    return $?
   fi
   keeper_swap_or_clean "$tmp" "$pending"
 }
@@ -272,7 +355,7 @@ _merge_locked() {
   case "$b" in
     *[0-9]-Librarian.sync-conflict-*|*[0-9]-_vaultkeeper.base.sync-conflict-*|*[0-9]-_vaultkeeper.sync-conflict-*.base)
       printf 'Machine-owned file %s is regenerated every tick; discarding quarantine copy.\n' "$b"
-      rm -f "$q_file"
+      _remove_quarantine_copy "$q_file" || return 1
       return 0
       ;;
   esac
@@ -291,7 +374,11 @@ _merge_locked() {
           "$MERGE_ADDED" "$b" "$MERGE_SKIPPED" >&2
         return 1
       fi
-      rm -f "$q_file"
+      if ! _remove_quarantine_copy "$q_file"; then
+        printf 'error: %s item(s) merged into Pending.md but %s could not be cleared; quarantine copy kept\n' \
+          "$MERGE_ADDED" "$b" >&2
+        return 1
+      fi
       printf 'Merged %s item(s) into Pending.md and cleared %s\n' "$MERGE_ADDED" "$b"
       return 0
       ;;
