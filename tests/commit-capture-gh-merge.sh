@@ -12,8 +12,8 @@
 # so a mutant that bypasses the mergedBy gate, re-enables the HEAD-equality
 # gate, or consults the reflog fails the suite instead of passing it.
 #
-# Both binaries are stubbed: git so no real repository is needed, gh so the PR
-# state is controlled exactly. Every gh call is traced, so negative cases can
+# Most cases stub both binaries. The branch-deletion case uses a real local Git
+# repository and a gh stub. Every gh call is traced, so negative cases can
 # assert which question gh was never asked — silence alone cannot distinguish
 # a correct skip from a hook that died on line one.
 
@@ -21,6 +21,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.."
 SCRIPT="${ROOT_DIR}/scripts/commit-capture.sh"
+PRE="${ROOT_DIR}/scripts/commit-capture-pre.sh"
 BIN_DIR=""
 STATE_HOME=""
 CFG_FILE=""
@@ -64,8 +65,15 @@ cat > "${BIN_DIR}/gh" <<STUB
 #!/usr/bin/env bash
 printf '%s\n' "gh \$*" >> "${TRACE_FILE}"
 case "\$*" in
+  "pr merge --delete-branch")
+    [ -n "\${GH_STUB_REQUIRED_SELECTOR:-}" ] || exit 99
+    [ "\$(git symbolic-ref --quiet HEAD)" = "refs/heads/\$GH_STUB_REQUIRED_SELECTOR" ] || exit 1
+    git switch --quiet master && git branch --quiet -d "\$GH_STUB_REQUIRED_SELECTOR" ;;
   "pr view "*)
     if [ -n "\${GH_STUB_VIEW_FAIL:-}" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
+    if [ -n "\${GH_STUB_REQUIRED_SELECTOR:-}" ] && [ "\$3" != "\$GH_STUB_REQUIRED_SELECTOR" ]; then
+      echo "no PR for selector \$3" >&2; exit 1
+    fi
     cat "${PR_JSON_FILE}" ;;
   "api user --jq .login")
     if [ -n "\${GH_STUB_USER_FAIL:-}" ]; then echo "HTTP 401: Bad credentials" >&2; exit 1; fi
@@ -197,6 +205,7 @@ gh_not_asked() { ! grep -qxF "gh $1" "$TRACE_FILE"; }
 
 MERGE_CMD='{"tool_input":{"command":"gh pr merge 123 --squash --delete-branch"},"tool_response":{}}'
 MERGE_CMD_NO_NUM='{"tool_input":{"command":"gh pr merge --squash"},"tool_response":{}}'
+PV_JSON="--json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files"
 
 # --- 1. a self-merged PR is captured ------------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser
@@ -221,7 +230,7 @@ case "$OUT" in
   *"files=scripts/keeper-core,tests/x.sh"*) : ;;
   *) fail "merge capture lost the changed files"$'\n'"got: $OUT" ;;
 esac
-gh_asked "pr view 123 --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" \
+gh_asked "pr view 123 $PV_JSON" \
   || fail "the gh path never asked gh for the PR state"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 gh_asked "api user --jq .login" \
   || fail "the gh path never attributed the merge to the gh account"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
@@ -250,15 +259,46 @@ case "$OUT" in
   *hash=*) fail "another user's merge produced a capture record" ;;
 esac
 
-# --- 4. no PR number: gh resolves the current branch's PR ---------------------
+# --- 4. an older snapshot leaves selection to gh ----------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser
 OUT="$(run_hook "$MERGE_CMD_NO_NUM")"
 case "$OUT" in
   *"hash=$MERGE_SHA"*) : ;;
   *) fail "gh pr merge without a number not captured"$'\n'"got: ${OUT:-<empty>}" ;;
 esac
-gh_asked "pr view --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" \
+gh_asked "pr view $PV_JSON" \
   || fail "numberless gh pr merge never asked gh for the current PR"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+
+# A matching tag makes Git's shortened symbolic ref ambiguous. The PR selector
+# still needs the branch's name after gh switches to master and deletes it.
+(
+  rm -rf "${STATE_HOME:?}/claude-obsidian"
+  : > "$TRACE_FILE"
+  mkdir "$BIN_DIR/gh-only" "$REPO_DIR/delete-branch"
+  ln -s ../gh "$BIN_DIR/gh-only/gh"
+  export PATH="$BIN_DIR/gh-only:$PATH" OBSIDIAN_LOCAL_MD="$CFG_FILE" XDG_STATE_HOME="$STATE_HOME"
+  export GH_STUB_REQUIRED_SELECTOR=feature/merged
+  cd "$REPO_DIR/delete-branch"
+  git init --quiet --initial-branch=master
+  git config core.hooksPath /dev/null
+  git config core.warnAmbiguousRefs true
+  git -c user.name=Tester -c user.email=test@example.com -c commit.gpgsign=false \
+    commit --quiet --allow-empty -m 'base commit'
+  git switch --quiet -c "$GH_STUB_REQUIRED_SELECTOR"
+  git -c tag.gpgSign=false tag "$GH_STUB_REQUIRED_SELECTOR"
+  PAYLOAD='{"tool_use_id":"remove-current-branch","tool_input":{"command":"gh pr merge --delete-branch"},"tool_response":{}}'
+  printf '%s' "$PAYLOAD" | bash "$PRE"
+  gh pr merge --delete-branch
+  [ "$(git symbolic-ref HEAD)" = refs/heads/master ] || fail "merge did not check out the base branch"
+  write_pr MERGED "$MERGE_SHA" mergeuser
+  OUT="$(printf '%s' "$PAYLOAD" | bash "$SCRIPT")"
+  case "$OUT" in
+    *"hash=$MERGE_SHA"*) : ;;
+    *) fail "numberless --delete-branch merge did not capture using the pre-hook branch"$'\n'"got: ${OUT:-<empty>}" ;;
+  esac
+  gh_asked "pr view feature/merged $PV_JSON" \
+    || fail "numberless --delete-branch merge did not ask gh about the pre-hook branch"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
+)
 
 # --- 5. non-merge gh calls stay silent ---------------------------------------
 write_pr MERGED "$MERGE_SHA" mergeuser
@@ -270,13 +310,12 @@ gh_not_asked "pr view" \
 # --- 6. silent paths are clean exits, not crashes -----------------------------
 write_pr OPEN "null" "null"
 run_hook_stderr "$MERGE_CMD"
-grep -qxF "gh pr view 123 --json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files" "$TRACE_FILE" \
+gh_asked "pr view 123 $PV_JSON" \
   || fail "the stderr case never reached the gh path"$'\n'"trace:"$'\n'"$(cat "$TRACE_FILE")"
 
 # --- 7. the PR selector is found wherever it sits, and --repo is forwarded ----
 # A bare `gh pr view` resolves the *current branch's* PR, so a selector the
 # parser misses can attribute a different merged PR to this call.
-PV_JSON="--json number,state,mergeCommit,mergedAt,mergedBy,url,title,baseRefName,files"
 selector_case() {
   local cmd="$1" want="$2"
   write_pr MERGED "$MERGE_SHA" mergeuser
