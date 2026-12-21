@@ -1,6 +1,6 @@
 {
   "name": "obsidian",
-  "version": "1.28.7",
+  "version": "1.28.8",
   "description": "Obsidian commit-context capture, verified runtime setup, and guided MCP connection onboarding for Codex.",
   "author": {
     "name": "nhangen"
