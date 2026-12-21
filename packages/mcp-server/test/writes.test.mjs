@@ -363,9 +363,11 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
     ["two-blanks", ["", ""]],
     ["only-punctuation", "!!!"],
     ["usable-then-unusable", ["ok", "!!!"]],
+    ["too-many", Array(21).fill("a"), /^tags: Too big/],
+    ["too-long", "a".repeat(101), /^tags: Too big/],
   ];
   const inbox = join(vaultPath, "Inbox");
-  for (const [index, [label, tag]] of invalidTags.entries()) {
+  for (const [index, [label, tag, detail = /^tags: Invalid string/]] of invalidTags.entries()) {
     await t.test(`rejects tags: ${label}`, async () => {
       const inboxBefore = (await readdir(inbox)).sort();
       const id = index + 10;
@@ -389,7 +391,7 @@ test("stdio server passes obsidian_keeper_save date and tags to the keeper", asy
       assert.equal(outcome.idempotency_key, idempotencyKey);
       assert.equal(outcome.status, "failed");
       assert.equal(outcome.error_code, "INVALID_INPUT");
-      assert.match(JSON.parse(rejected.result.content[0].text).detail, /^tags: Invalid string/);
+      assert.match(JSON.parse(rejected.result.content[0].text).detail, detail);
       assert.deepEqual((await readdir(inbox)).sort(), inboxBefore);
     });
   }
