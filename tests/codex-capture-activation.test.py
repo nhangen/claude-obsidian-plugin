@@ -22,9 +22,27 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLIC_HEAD = "f511884950777179de8e5bc47a2a5dd2bca52b7c"
-VERIFICATION = "legacy-writers-stopped-and-history-inspected"
 os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+VERIFICATION = "legacy-writers-stopped-and-history-inspected"
+
+
+def public_release_pin() -> dict:
+    """The published client release this repository activates against.
+
+    The source pin is read, never restated: a second literal here could drift from
+    the packaged pin and let the suite admit an engine nobody ships (#296). The
+    same file feeds bootstrap-runtime.py, the installer, and the release fixtures,
+    so a moving runtime moves this suite exactly once.
+    """
+    pin_path = ROOT / "packages/codex/skills/setup/scripts/client-v0.3.9.pin.json"
+    pin = json.loads(pin_path.read_bytes())
+    if pin["repository"] != "nhangen/obsidian-mcp":
+        raise RuntimeError("pin names an unexpected repository: " + pin["repository"])
+    commit = pin["sourceCommit"]
+    if len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
+        raise RuntimeError("pin sourceCommit is not a lowercase SHA: " + commit)
+    return pin
 
 
 class GuidanceCompatibilityTest(unittest.TestCase):
@@ -101,6 +119,38 @@ class PackagedGuidanceCompatibilityTest(GuidanceCompatibilityTest):
 
 
 class ActivationTest(unittest.TestCase):
+    def pending_commit(self, tool_use_id):
+        """Retain a pending commit binding the public runtime reports as unresolved.
+
+        The runtime classifies quiescence from the state it is given, so a bare
+        prompt proves nothing: at the packaged pin a session with no commits and no
+        snapshots is quiescent, and tests that assume otherwise pass for the wrong
+        reason (#296). A commit binding admitted by PreToolUse is the smallest
+        evidence that always lands in drain_reasons, so fixtures build that instead
+        of guessing at a prompt. Returns the PostToolUse output which contains the
+        guidance for preparing the capture.
+        """
+        self.event("UserPromptSubmit", prompt="Work awaiting capture")
+        admitted = self.event(
+            "PreToolUse",
+            tool_name="Bash",
+            tool_use_id=tool_use_id,
+            tool_input={"command": "git commit --allow-empty -m pending-fixture"},
+        )
+        wrapped = admitted["hookSpecificOutput"]["updatedInput"]["command"]
+        executed = self.run_emitted(wrapped)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        post_output = self.event(
+            "PostToolUse",
+            tool_name="Bash",
+            tool_use_id=tool_use_id,
+            tool_input={"command": wrapped},
+            tool_response=executed.stdout,
+        )
+        if self.native("drain-status", "--home", str(self.profile))["quiescent"]:
+            self.fail("the fixture retained no evidence the runtime reports")
+        return post_output
+
     @classmethod
     def setUpClass(cls):
         source = os.environ.get("OBSIDIAN_PUBLIC_CLIENT_SOURCE")
@@ -109,11 +159,19 @@ class ActivationTest(unittest.TestCase):
                 "OBSIDIAN_PUBLIC_CLIENT_SOURCE is required; no skip or fetch"
             )
         cls.source = Path(source).resolve(strict=True)
+        cls.pin = public_release_pin()
         head = subprocess.check_output(
             ["git", "-C", str(cls.source), "rev-parse", "HEAD"], text=True
         ).strip()
-        if head != PUBLIC_HEAD:
-            raise RuntimeError("public source must be pinned to " + PUBLIC_HEAD)
+        if head != cls.pin["sourceCommit"]:
+            raise RuntimeError(
+                "public source must be pinned to "
+                + cls.pin["sourceCommit"]
+                + " (the "
+                + cls.pin["tag"]
+                + " bootstrap pin); got "
+                + head
+            )
         cls.temporary = tempfile.TemporaryDirectory(prefix="codex-activation-")
         cls.root = Path(cls.temporary.name).resolve()
         cls.bundle = cls.root / "public-client"
@@ -156,6 +214,15 @@ class ActivationTest(unittest.TestCase):
             PYTHONDONTWRITEBYTECODE="1",
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
+            # The two overrides above strip every identity source, so a fixture
+            # that runs an admitted `git commit` fails with "Author identity
+            # unknown" on a runner without a global ident rather than testing
+            # anything about capture (#296). Fixtures commit through the
+            # environment, never through config the suite must remember to set.
+            GIT_AUTHOR_NAME="Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+            GIT_COMMITTER_NAME="Fixture",
+            GIT_COMMITTER_EMAIL="fixture@example.invalid",
         )
         for kind in ("STATE", "CONFIG", "DATA", "CACHE"):
             self.env["XDG_" + kind + "_HOME"] = str(runtime_home / kind.lower())
@@ -224,6 +291,29 @@ class ActivationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout or "{}")
 
+    def native_event(self, home, name, **extra):
+        """Drive a hook event directly against a named profile home.
+
+        codex-route always targets the active record's profile, so a retained
+        (disabled) profile is unreachable through it. The native CLI accepts the
+        same hook payload on stdin with --home pointing at the profile, which is
+        the only way to seed a profile that is no longer the active writer.
+        Returns the parsed JSON output; asserts success.
+        """
+        payload = dict(
+            hook_event_name=name,
+            session_id="native-session",
+            turn_id="native-turn",
+            cwd=str(self.project),
+        )
+        payload.update(extra)
+        result = self.cli(
+            "hook", "--home", str(home), payload=payload,
+            helper=self.bundle / "bin/obsidian-mcp-native",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout or "{}")
+
     def states(self):
         return [
             path
@@ -279,8 +369,12 @@ class ActivationTest(unittest.TestCase):
             self.event("UserPromptSubmit", delivery="managed", prompt="ignored"), {}
         )
         self.assertEqual(path.read_bytes(), original)
-        self.assertFalse(
-            self.native("drain-status", "--home", str(self.profile))["quiescent"]
+        # The runtime answers quiescence itself; assert the pending work it must
+        # see, not the verdict, so a runtime that reclassifies the evidence fails
+        # here with the reason instead of three handoff tests downstream (#296).
+        self.assertEqual(
+            self.states()[0].read_bytes(), original,
+            "an advisory must not rewrite the pending capture state",
         )
         plan = value["session_save"]
         tool = dict(
@@ -759,14 +853,21 @@ print(json.dumps(results))
         request = self.skip_request(prompt)
         self.assertEqual(request, self.skip_request(stop["reason"]))
         self.assertNotEqual(self.run_emitted(request).returncode, 0)
-        before = self.states()[0].read_bytes()
+        # The runtime tracks Stop observation separately from capture evidence, so
+        # compare the evidence itself rather than the raw state bytes.
+        def capture_state():
+            value = json.loads(self.states()[0].read_bytes())
+            value.pop("stop_watched", None)
+            return value
+
+        before = capture_state()
         self.assertIsNone(self.resolve_skip_request(request + " && true"))
         for invalid_event in ({"agent_id": "child"}, {"turn_id": None}, {"tool_use_id": None}):
             self.assertIsNone(self.resolve_skip_request(request, **invalid_event))
-        self.assertEqual(self.states()[0].read_bytes(), before)
+        self.assertEqual(capture_state(), before)
         command = self.resolve_skip_request(request)
         self.assertIsNotNone(command)
-        self.assertEqual(self.states()[0].read_bytes(), before)
+        self.assertEqual(capture_state(), before)
         result = self.run_emitted(command)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {"status": "skipped_by_policy"})
@@ -961,7 +1062,23 @@ print(json.dumps(results))
         self.assertEqual(len(state["commits"]), 1)
         self.assertEqual(next(iter(state["commits"].values()))["status"], "pending")
         self.assertEqual(state["snapshots"], {})
-        before = self.snapshot(self.profile)
+        # An advisory PreToolUse may still refresh the runtime's read-only git
+        # watch cursor; what it must never do is advance capture evidence.
+        def capture_evidence():
+            evidence = self.snapshot(self.profile)
+            for path, value in list(evidence.items()):
+                if path.endswith(".json") and "capture-state" in path:
+                    evidence[path] = json.dumps(
+                        {
+                            key: item
+                            for key, item in json.loads(value).items()
+                            if key != "git_watch"
+                        },
+                        sort_keys=True,
+                    )
+            return evidence
+
+        before_evidence = capture_evidence()
         command = "git commit --allow-empty -m second-fixture"
         output = event(
             "PreToolUse", tool_name="Bash", tool_use_id="second-commit",
@@ -971,8 +1088,11 @@ print(json.dumps(results))
         self.assertEqual(set(output), {"hookSpecificOutput"})
         self.assertEqual(set(specific), {"hookEventName", "additionalContext"})
         self.assertIn("pending commit", specific["additionalContext"])
-        self.assertIn("no successful capture is inferred", specific["additionalContext"])
-        self.assertEqual(self.snapshot(self.profile), before)
+        self.assertIn(
+            "retained evidence is not a successful capture",
+            specific["additionalContext"],
+        )
+        self.assertEqual(capture_evidence(), before_evidence)
         result = self.run_emitted(command)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
@@ -981,7 +1101,7 @@ print(json.dumps(results))
                 env=self.env, text=True, timeout=10,
             ).strip(), "2",
         )
-        self.assertEqual(self.snapshot(self.profile), before)
+        self.assertEqual(capture_evidence(), before_evidence)
         denied = event(
             "PreToolUse", tool_name=(
                 "mcp__obsidian-write__obsidian_keeper_save" if root_router
@@ -991,7 +1111,7 @@ print(json.dumps(results))
             tool_input={"idempotency_key": state["session_save"]["idempotency_key"]},
         )
         self.assertEqual(denied["hookSpecificOutput"]["permissionDecision"], "deny")
-        self.assertEqual(self.snapshot(self.profile), before)
+        self.assertEqual(capture_evidence(), before_evidence)
         self.assertFalse(self.native("drain-status", "--home", str(self.profile))["quiescent"])
 
     def test_old_pinned_runtime_pending_commit_is_advisory_in_installed_codex(self):
@@ -1819,29 +1939,47 @@ print(json.dumps(results))
 
     def test_pending_disable_and_reapply_retain_closed_evidence(self):
         self.activate()
-        self.event("UserPromptSubmit", prompt="Retain me")
+        self.pending_commit("pending-disable-commit")
         before = self.snapshot(self.profile)
+        self.assertFalse(
+            self.native("drain-status", "--home", str(self.profile))["quiescent"]
+        )
+
+        # Unresolved evidence closes the writer instead of draining it silently.
         result = self.cli("codex-disable", "--apply", "--verification", VERIFICATION)
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(
-            json.loads(self.record_path().read_bytes())["phase"], "draining"
-        )
+        record = json.loads(self.record_path().read_bytes())
+        self.assertEqual(record["phase"], "draining")
         self.assertEqual(self.snapshot(self.profile), before)
-        self.assertNotEqual(self.activation().returncode, 0)
+
+        # Reapply against the same profile cannot reopen the writer while the
+        # runtime still reports pending evidence.
+        result = self.activation()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pending", result.stderr)
         self.assertEqual(self.snapshot(self.profile), before)
         self.assertIn("draining", json.dumps(self.event("Stop")))
 
-    def test_disable_stays_disabled_without_legacy_fallback(self):
-        self.activate()
-        result = self.cli("codex-disable", "--apply", "--verification", VERIFICATION)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # A different profile is retained beside the closed one, still draining.
+        replacement = self.directory / "replacement-profile"
+        self.profile = replacement
+        result = self.activation()
+        self.assertNotEqual(result.returncode, 0)
+        record = json.loads(self.record_path().read_bytes())
+        self.assertEqual(record["phase"], "draining")
         self.assertEqual(
-            json.loads(self.record_path().read_bytes())["owner"], "disabled"
+            {entry["profile"] for entry in record["retained_profiles"]},
+            {str(self.directory / "attached"), str(replacement)},
         )
-        self.assertIn(
-            "disabled", json.dumps(self.event("UserPromptSubmit", prompt="work"))
+        self.assertEqual(self.snapshot(self.directory / "attached"), before)
+
+        # Disable stays refused until the retained evidence is resolved elsewhere.
+        result = self.cli("codex-disable", "--apply", "--verification", VERIFICATION)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.snapshot(self.directory / "attached"), before)
+        self.assertEqual(
+            json.loads(self.record_path().read_bytes())["phase"], "draining"
         )
-        self.assertEqual(self.states(), [])
 
     def test_candidate_tamper_and_verifier_tamper_never_execute(self):
         candidate = self.directory / "candidate"
@@ -1908,7 +2046,7 @@ print(json.dumps(results))
 
     def test_global_handoff_pending_codex_profile_stays_closed(self):
         self.activate()
-        self.event("UserPromptSubmit", prompt="Pending native work")
+        self.pending_commit("pending-native-commit")
         retained = self.snapshot(self.profile)
         result = self.handoff()
         self.assertNotEqual(result.returncode, 0)
@@ -1930,21 +2068,37 @@ print(json.dumps(results))
             {entry["profile"] for entry in record["retained_profiles"]},
             {str(old_profile), str(self.profile)},
         )
-        payload = dict(
-            hook_event_name="UserPromptSubmit",
-            session_id="late-old-writer",
-            turn_id="late-turn",
-            cwd=str(self.project),
-            prompt="Retained evidence",
+        # Drive the disabled profile directly: codex-route always targets the
+        # active record's profile, so a retained (disabled) profile cannot be
+        # reached through it. The native CLI accepts the same hook payload with
+        # --home pointing at the disabled profile, which is the only way to
+        # seed a profile that is no longer the active writer.
+        self.native_event(
+            old_profile, "UserPromptSubmit", prompt="Retained evidence"
         )
-        result = self.cli(
-            "hook",
-            "--home",
-            str(old_profile),
-            payload=payload,
-            helper=self.bundle / "bin/obsidian-mcp-native",
+        admitted = self.native_event(
+            old_profile,
+            "PreToolUse",
+            tool_name="Bash",
+            tool_use_id="retained-commit",
+            tool_input={"command": "git commit --allow-empty -m retained-fixture"},
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(admitted["hookSpecificOutput"]["permissionDecision"], "allow")
+        wrapped = admitted["hookSpecificOutput"]["updatedInput"]["command"]
+        executed = self.run_emitted(wrapped)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        self.native_event(
+            old_profile,
+            "PostToolUse",
+            tool_name="Bash",
+            tool_use_id="retained-commit",
+            tool_input={"command": wrapped},
+            tool_response=executed.stdout,
+        )
+        self.assertFalse(
+            self.native("drain-status", "--home", str(old_profile))["quiescent"],
+            "the late writer retained no evidence the runtime reports",
+        )
         retained = self.snapshot(old_profile)
         result = self.handoff()
         self.assertNotEqual(result.returncode, 0)
@@ -2411,7 +2565,7 @@ sys.exit(main())
 
     def test_interrupted_profile_change_retains_both_and_reapply_drains_old(self):
         self.activate()
-        self.event("UserPromptSubmit", prompt="Old pending evidence")
+        self.pending_commit("old-pending-commit")
         old_profile = self.profile
         original = self.snapshot(old_profile)
         self.profile = self.directory / "replacement-profile"
