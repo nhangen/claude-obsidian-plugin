@@ -49,6 +49,9 @@ jobs:
           npm run build
           test -s dist/stdio.mjs
 
+      - name: Verify the client pin against the published release
+        run: python3 scripts/verify-mcp-client-pin.py --published
+
       - name: Set expected origin for MCP tests
         run: git remote set-url origin https://github.com/nhangen/claude-obsidian-plugin
 
