@@ -49,9 +49,6 @@ jobs:
           npm run build
           test -s dist/stdio.mjs
 
-      - name: Verify the client pin against the published release
-        run: python3 scripts/verify-mcp-client-pin.py --published
-
       - name: Set expected origin for MCP tests
         run: git remote set-url origin https://github.com/nhangen/claude-obsidian-plugin
 
@@ -64,6 +61,11 @@ jobs:
 
       - name: Run all shell and MCP suites
         run: bash tests/run-all.sh
+
+      - name: Verify the client pin against the published release
+        # A release commit is tagged before the catalog can pin it.
+        if: github.ref_type != 'tag'
+        run: python3 scripts/verify-mcp-client-pin.py --published
 
   sync-packages:
     name: Publish synchronized marketplace packages

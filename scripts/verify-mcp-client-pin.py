@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import re
 import subprocess
@@ -61,12 +62,30 @@ def verify_source(catalog: dict, working_version: str) -> None:
     expect("contract.contractVersion", contract["contractVersion"], json.loads(pinned)["contractVersion"])
 
 
+def verify_current(catalog: dict, working_version: str) -> None:
+    release = catalog["release"]
+    tag, working_tag = release["tag"], f"mcp-v{working_version}"
+    result = subprocess.run(
+        ["git", "-C", str(ROOT), "for-each-ref", "--format=%(refname:short) %(objectname) %(*objectname)", "refs/tags/mcp-v*"],
+        capture_output=True, text=True,
+    )
+    if result.returncode:
+        fail(f"cannot list release tags: {result.stderr.strip()}")
+    # Annotated tags list their own object first and the commit last.
+    tags = {name: commits[-1] for name, *commits in map(str.split, result.stdout.splitlines())}
+    if tag not in tags:
+        fail(f"release tag {tag} is not in this clone; run git fetch --tags")
+    expect(f"commit tagged {tag}", tags[tag], release["sourceCommit"])
+    if working_tag in tags and working_tag != tag:
+        fail(f"{working_tag} is released but the catalog still pins {tag}")
+
+
 def download(url: str) -> bytes:
     for attempt in range(3):
         try:
             with urllib.request.urlopen(url, timeout=30) as response:
                 return response.read()
-        except OSError as error:
+        except (OSError, http.client.HTTPException) as error:
             if attempt == 2:
                 fail(f"cannot download {url}: {error}")
             time.sleep(2 * (attempt + 1))
@@ -91,10 +110,18 @@ def main() -> int:
     parser.add_argument("--published", action="store_true", help="also download and check the release assets")
     args = parser.parse_args()
     catalog = json.loads(args.catalog.read_text())
-    verify_source(catalog, json.loads((ROOT / PACKAGE).read_text())["version"])
+    working_version = json.loads((ROOT / PACKAGE).read_text())["version"]
+    verify_source(catalog, working_version)
     if args.published:
+        verify_current(catalog, working_version)
         verify_published(catalog)
-    print(f"mcp-client-pin: {catalog['release']['tag']} verified")
+    tag = catalog["release"]["tag"]
+    message = f"mcp-client-pin: {tag} verified"
+    if not args.published:
+        message += "; published assets not checked"
+    if tag != f"mcp-v{working_version}":
+        message += f"; contract not compared because the working version is {working_version}"
+    print(message)
     return 0
 
 
