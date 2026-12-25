@@ -1967,6 +1967,33 @@ class OwnershipTests(unittest.TestCase):
                 self.assertIn("BUNDLE_UNTRUSTED", result.stderr)
                 self.assertNotIn("does not advertise", result.stderr)
 
+    @unittest.skipUnless(
+        os.environ.get("OBSIDIAN_PUBLIC_CLIENT_SOURCE"),
+        "set OBSIDIAN_PUBLIC_CLIENT_SOURCE to the CI-pinned public capture source",
+    )
+    def test_shipped_verifier_accepts_the_pinned_public_release(self):
+        source = Path(os.environ["OBSIDIAN_PUBLIC_CLIENT_SOURCE"])
+        bundle = self.case / "public-release"
+        subprocess.run(
+            [
+                sys.executable, "-B", str(source / "scripts/pack-obsidian-mcp-client.py"),
+                "--output", str(bundle),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        release = (bundle / "release.json").read_bytes()
+        for owner in OWNERS:
+            with self.subTest(owner=owner):
+                metadata = runpy.run_path(str(owner))["codex_verify"](
+                    {
+                        "bundle": str(bundle),
+                        "externalReleaseSha256": hashlib.sha256(release).hexdigest(),
+                    }
+                )
+                self.assertEqual(metadata["releaseId"], json.loads(release)["releaseId"])
+
     def test_failed_capabilities_probe_does_not_expose_raw_output(self):
         profile = self.user_profile("unavailable")
         self.register_profiles({}, default=profile)

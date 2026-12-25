@@ -92,8 +92,8 @@ canonical_keeper = (root / "scripts/keeper").read_bytes()
 assert (skill_root / "scripts/keeper").read_bytes() == canonical_keeper.replace(b"legacy -- bash", b"legacy --host codex -- bash")
 import hashlib
 verifier = (skill_root / "scripts/lib/obsidian-mcp-client-install").read_bytes()
-assert len(verifier) == 38431
-assert hashlib.sha256(verifier).hexdigest() == "d3f1e9bb467587294431c7e41665b8a3fa987036cf7ca207a79ae1c4f4243e16"
+assert len(verifier) == 40176
+assert hashlib.sha256(verifier).hexdigest() == "f1afba67051c573c6d770d9c7316bce34b468d07c8da27904b2f63ce7bc0ec5e"
 
 mcp_helpers = root / "packages/mcp-server/helpers"
 mcp_drift = os.environ.get("MCP_SERVER_TEST_VENDOR_DRIFT")
@@ -163,7 +163,7 @@ if manifest.get("requires_local_executor") is not True:
 PY
 [ -f "$SKILL_ROOT/SKILL.md" ] || fail "installed skill is missing"
 [ -f "$INSTALLED/skills/setup/SKILL.md" ] || fail "installed setup skill is missing"
-[ -f "$INSTALLED/skills/setup/scripts/client-v0.3.9.pin.json" ] || fail "installed runtime pins are missing"
+[ -f "$INSTALLED/skills/setup/scripts/client-v0.3.10.pin.json" ] || fail "installed runtime pins are missing"
 python3 -I -B "$INSTALLED/skills/setup/scripts/bootstrap-runtime.py" --help \
   >"$TMP/setup-help.out" || fail "installed setup entrypoint failed"
 grep -q -- '--apply' "$TMP/setup-help.out" || fail "installed setup has no explicit apply option"
