@@ -123,10 +123,11 @@ refuse an unsupported runtime, not silently substitute an isolated profile.
 
 An explicitly supplied release-metadata SHA-256 is the trust input. The plugin
 authenticates its vendored standalone verifier against the published
-`client-v0.3.10` installer. That pin is separate from the bootstrap pin on
-purpose; update it when a client release changes the release metadata format, then verifies the selected runtime before executing capabilities,
-profile operations or hooks. Installed releases and standalone bundles retain
-their respective inventory checks. Runtime verification is local; hooks do not
+`client-v0.3.10` installer, then verifies the selected runtime before executing
+capabilities, profile operations or hooks. The verifier pin is separate from the
+bootstrap pin on purpose; update it when a client release changes the release
+metadata format. Installed releases and standalone bundles retain their
+respective inventory checks. Runtime verification is local; hooks do not
 download dependencies or obtain credentials.
 
 Generated commit and recovery commands re-enter the packaged guard. It checks
