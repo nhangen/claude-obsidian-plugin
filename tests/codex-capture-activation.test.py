@@ -35,7 +35,7 @@ def public_release_pin() -> dict:
     same file feeds bootstrap-runtime.py, the installer, and the release fixtures,
     so a moving runtime moves this suite exactly once.
     """
-    pin_path = ROOT / "packages/codex/skills/setup/scripts/client-v0.3.9.pin.json"
+    pin_path = ROOT / "packages/codex/skills/setup/scripts/client-v0.3.10.pin.json"
     pin = json.loads(pin_path.read_bytes())
     if pin["repository"] != "nhangen/obsidian-mcp":
         raise RuntimeError("pin names an unexpected repository: " + pin["repository"])
@@ -145,25 +145,25 @@ class GuidanceCompatibilityTest(unittest.TestCase):
 
     def test_drift_names_both_identities_only_when_they_differ(self):
         drift = self.runtime["codex_drift"]
-        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.9"}
+        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.10"}
         for record, pin in (
             (None, pinned),
             ({"releaseId": "a" * 64}, pinned),
             ({"releaseId": "a" * 64}, None),
-            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.9"}),
+            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.10"}),
             ({}, pinned),
             ({"releaseId": 7}, pinned),
             ({"releaseId": "a" * 64}, "not a pin"),
         ):
             with self.subTest(record=record, pin=pin):
                 self.assertIsNone(drift(record, pin))
-        older = {"releaseId": "b" * 64, "tag": "client-v0.3.8"}
+        older = {"releaseId": "b" * 64, "tag": "client-v0.3.9"}
         self.assertEqual(
             drift(older, pinned),
             dict(
                 release_id="b" * 64,
                 pinned_release_id="a" * 64,
-                pinned_tag="client-v0.3.9",
+                pinned_tag="client-v0.3.10",
                 upgrade=(
                     "re-run codex-activate against the pinned release directory "
                     "with --create-profile; an existing attached profile cannot "

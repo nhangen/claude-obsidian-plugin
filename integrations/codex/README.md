@@ -52,8 +52,8 @@ private routing state. Claude ownership and normal-home configuration are not
 replaced. See [the package activation contract](../../packages/codex/README.md#native-capture-activation).
 
 This source capability depends on public runtime support pinned by the packaged
-`client-v0.3.9` release pin; see
-`packages/codex/skills/setup/scripts/client-v0.3.9.pin.json` for the source
+`client-v0.3.10` release pin; see
+`packages/codex/skills/setup/scripts/client-v0.3.10.pin.json` for the source
 commit that is the only copy of the pin.
 Installation, hook trust and capture activation are separate gates. Administrator-managed
 activation is not shipped by this slice, and unselected managed delivery cannot duplicate

@@ -1686,8 +1686,8 @@ def route(event, fallback, arguments):
         return public_hook(profile, descriptor, value, event, deadline)
 
 
-VERIFIER_SHA256 = "d3f1e9bb467587294431c7e41665b8a3fa987036cf7ca207a79ae1c4f4243e16"
-VERIFIER_SIZE = 38431
+VERIFIER_SHA256 = "f1afba67051c573c6d770d9c7316bce34b468d07c8da27904b2f63ce7bc0ec5e"
+VERIFIER_SIZE = 40176
 CODEX_EVENTS = ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart")
 CODEX_WRITES = (
     "mcp__obsidian_write__obsidian_keeper_save",

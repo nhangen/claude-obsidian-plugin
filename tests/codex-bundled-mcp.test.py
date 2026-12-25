@@ -248,7 +248,7 @@ class LoaderTest(unittest.TestCase):
     def runtime(self):
         import hashlib
 
-        pin_path = self.package / "skills/setup/scripts/client-v0.3.9.pin.json"
+        pin_path = self.package / "skills/setup/scripts/client-v0.3.10.pin.json"
         pin = json.loads(pin_path.read_bytes())
         pin["releaseId"] = json.loads(self.metadata)["releaseId"]
         digest = hashlib.sha256(self.metadata).hexdigest()
@@ -534,7 +534,7 @@ class LoaderTest(unittest.TestCase):
         record = self.codex_home / "obsidian-connection.json"
         original_record = record.read_bytes()
         original_slot = (self.prefix / "current").readlink()
-        pin_path = self.package / "skills/setup/scripts/client-v0.3.9.pin.json"
+        pin_path = self.package / "skills/setup/scripts/client-v0.3.10.pin.json"
         original = pin_path.read_bytes()
         pin = json.loads(original)
         pin["releaseId"] = "f" * 64
@@ -581,7 +581,7 @@ class LoaderTest(unittest.TestCase):
         installed = self.installed_package()
         for relative in (
             "skills/commit-capture/scripts/lib/obsidian-mcp-client-install",
-            "skills/setup/scripts/client-v0.3.9.pin.json",
+            "skills/setup/scripts/client-v0.3.10.pin.json",
         ):
             with self.subTest(relative=relative):
                 path = installed / relative

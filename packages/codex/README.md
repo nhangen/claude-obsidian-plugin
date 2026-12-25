@@ -15,7 +15,7 @@ connection setup; do not use another chat's success as its acceptance evidence.
 
 The `setup` skill verifies, installs, or reuses the public client runtime as a
 plugin implementation dependency. It resolves its helper from the installed
-skill, authenticates fixed `nhangen/obsidian-mcp` `client-v0.3.9` release pins,
+skill, authenticates fixed `nhangen/obsidian-mcp` `client-v0.3.10` release pins,
 and delegates lifecycle to a freshly verified standalone public installer.
 It needs Python 3.11+ on macOS, Linux, or WSL, without a private tools checkout.
 
@@ -116,17 +116,18 @@ record also recognizes physical home aliases, including case aliases on
 case-insensitive filesystems; ambiguous or corrupt inventory closes admission.
 The public runtime must advertise attached user-wide Codex capture, native turn
 identities, and the required recovery operations. Its new attached-profile
-capability comes from the public source pinned by the packaged `client-v0.3.9`
+capability comes from the public source pinned by the packaged `client-v0.3.10`
 release pin
-(`packages/codex/skills/setup/scripts/client-v0.3.9.pin.json`). Activation must
+(`packages/codex/skills/setup/scripts/client-v0.3.10.pin.json`). Activation must
 refuse an unsupported runtime, not silently substitute an isolated profile.
 
 An explicitly supplied release-metadata SHA-256 is the trust input. The plugin
-authenticates its vendored standalone verifier against the published 0.3.1
-installer pin, which stays separate from the `client-v0.3.9` bootstrap pin on
-purpose, then verifies the selected runtime before executing capabilities,
-profile operations or hooks. Installed releases and standalone bundles retain
-their respective inventory checks. Runtime verification is local; hooks do not
+authenticates its vendored standalone verifier against the published
+`client-v0.3.10` installer, then verifies the selected runtime before executing
+capabilities, profile operations or hooks. The verifier pin is separate from the
+bootstrap pin on purpose; update it when a client release changes the release
+metadata format. Installed releases and standalone bundles retain their
+respective inventory checks. Runtime verification is local; hooks do not
 download dependencies or obtain credentials.
 
 Generated commit and recovery commands re-enter the packaged guard. It checks
