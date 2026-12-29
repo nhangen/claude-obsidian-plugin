@@ -67,6 +67,14 @@ jobs:
         if: github.ref_type != 'tag'
         run: python3 scripts/verify-mcp-client-pin.py --published
 
+      - name: Verify the Codex client pin against the published release
+        run: |
+          for attempt in 1 2 3; do
+            python3 packages/codex/skills/setup/scripts/bootstrap-runtime.py && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
+
   sync-packages:
     name: Publish synchronized marketplace packages
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
