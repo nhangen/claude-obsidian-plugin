@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: nhangen/obsidian-mcp
-          ref: a23d026815abe67d0eb7660e15e761e67129deda
+          ref: a86c3b6d722c21e960fd1531cc42c68c25f6c1b1
           path: .test-deps/obsidian-mcp
           persist-credentials: false
 
@@ -66,6 +66,14 @@ jobs:
         # A release commit is tagged before the catalog can pin it.
         if: github.ref_type != 'tag'
         run: python3 scripts/verify-mcp-client-pin.py --published
+
+      - name: Verify the Codex client pin against the published release
+        run: |
+          for attempt in 1 2 3; do
+            python3 packages/codex/skills/setup/scripts/bootstrap-runtime.py && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
 
   sync-packages:
     name: Publish synchronized marketplace packages

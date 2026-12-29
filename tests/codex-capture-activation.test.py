@@ -35,7 +35,7 @@ def public_release_pin() -> dict:
     same file feeds bootstrap-runtime.py, the installer, and the release fixtures,
     so a moving runtime moves this suite exactly once.
     """
-    pin_path = ROOT / "packages/codex/skills/setup/scripts/client-v0.3.10.pin.json"
+    pin_path = ROOT / "packages/codex/skills/setup/scripts/client-v0.3.11.pin.json"
     pin = json.loads(pin_path.read_bytes())
     if pin["repository"] != "nhangen/obsidian-mcp":
         raise RuntimeError("pin names an unexpected repository: " + pin["repository"])
@@ -145,29 +145,32 @@ class GuidanceCompatibilityTest(unittest.TestCase):
 
     def test_drift_names_both_identities_only_when_they_differ(self):
         drift = self.runtime["codex_drift"]
-        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.10"}
+        pinned = {"releaseId": "a" * 64, "tag": "client-v0.3.11"}
         for record, pin in (
             (None, pinned),
             ({"releaseId": "a" * 64}, pinned),
             ({"releaseId": "a" * 64}, None),
-            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.10"}),
+            ({"releaseId": "a" * 64}, {"tag": "client-v0.3.11"}),
             ({}, pinned),
             ({"releaseId": 7}, pinned),
             ({"releaseId": "a" * 64}, "not a pin"),
         ):
             with self.subTest(record=record, pin=pin):
                 self.assertIsNone(drift(record, pin))
-        older = {"releaseId": "b" * 64, "tag": "client-v0.3.9"}
+        older = {"releaseId": "b" * 64, "tag": "client-v0.3.10"}
         self.assertEqual(
             drift(older, pinned),
             dict(
                 release_id="b" * 64,
                 pinned_release_id="a" * 64,
-                pinned_tag="client-v0.3.10",
+                pinned_tag="client-v0.3.11",
                 upgrade=(
-                    "re-run codex-activate against the pinned release directory "
-                    "with --create-profile; an existing attached profile cannot "
-                    "be rebound"
+                    "if this binding is older than the pin, install the pinned "
+                    "release, then preview capture-owner.py rebind with --bundle "
+                    "and --release-sha256 and repeat with --apply; it moves every "
+                    "capture setup, including Claude's, and is refused while one "
+                    "is draining. If this binding is newer, update the plugin "
+                    "instead"
                 ),
             ),
         )
@@ -2327,8 +2330,8 @@ print(json.dumps(results))
 
     def test_status_reports_release_drift_without_rewriting_state(self):
         # A pin bump leaves a working but older capture: activation keeps the
-        # release it ran with and a profile cannot be rebound, so status has to
-        # name both identities and the upgrade path, and stay read-only.
+        # release it ran with until rebind moves it, so status has to name both
+        # identities and the upgrade path, and stay read-only.
         self.activate()
         path = self.record_path()
         value = json.loads(path.read_bytes())
@@ -2354,7 +2357,7 @@ print(json.dumps(results))
                 upgrade=status["release_drift"]["upgrade"],
             ),
         )
-        self.assertIn("--create-profile", status["release_drift"]["upgrade"])
+        self.assertIn("capture-owner.py rebind", status["release_drift"]["upgrade"])
         self.assertEqual(self.snapshot(), before)
 
     def test_status_omits_drift_when_the_binding_matches_the_pin(self):
