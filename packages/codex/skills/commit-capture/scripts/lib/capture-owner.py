@@ -1821,9 +1821,9 @@ def codex_pin():
 def codex_drift(record, pin):
     """Report a binding still running a release older or newer than the pin.
 
-    Activation intentionally keeps the client release it was activated with,
-    and codex_profile refuses to rebind an existing profile to another bundle,
-    so a pin bump leaves a working but older capture that nothing reports.
+    Activation keeps the client release it was activated with until rebind
+    moves it, so a pin bump leaves a working but older capture that nothing
+    else reports.
     """
     pinned = pin.get("releaseId") if isinstance(pin, dict) else None
     if not isinstance(record, dict) or not isinstance(pinned, str):
@@ -1835,8 +1835,11 @@ def codex_drift(record, pin):
         release_id=release_id,
         pinned_release_id=pinned,
         pinned_tag=pin.get("tag"),
-        upgrade="re-run codex-activate against the pinned release directory with "
-        "--create-profile; an existing attached profile cannot be rebound",
+        upgrade="if this binding is older than the pin, install the pinned release, "
+        "then preview capture-owner.py rebind with --bundle and --release-sha256 and "
+        "repeat with --apply; it moves every capture setup, including Claude's, and "
+        "is refused while one is draining. If this binding is newer, update the "
+        "plugin instead",
     )
 
 

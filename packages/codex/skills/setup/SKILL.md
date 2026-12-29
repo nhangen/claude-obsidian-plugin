@@ -292,11 +292,22 @@ profile as a workaround. Existing registered profiles retain their pinned launch
 
 `codex-status` reports `release_drift` when the binding's `releaseId` is not the
 pinned one, naming both identities and the tag they came from. Activation keeps
-the release it ran with, and a profile cannot be rebound to another bundle, so a
-pin bump leaves an older client capturing without failing. The upgrade path is to
-run the activation plan above again against the pinned release directory with a
-new `--create-profile` and a new private profile; the retained older profile keeps
-its own evidence and drain inventory instead of being rewritten.
+the release it ran with, so a pin bump leaves an older client capturing without
+failing. If the binding is older than the pin, install the pinned release with
+the bootstrap helper, then preview the move:
+
+```bash
+python3 "<installed plugin>/skills/commit-capture/scripts/lib/capture-owner.py" \
+  rebind --bundle "<runtime prefix>/releases/<pinned releaseId>" \
+  --release-sha256 "<obsidian-mcp-client.release.json sha256 from the pin file>"
+```
+
+`rebind` moves every capture setup on this machine, including Claude's, and keeps
+their profiles and capture records. Get authorization for that scope, then repeat
+with `--apply`. It is refused while a handoff or Codex activation is `draining`;
+finish that first, using the release the binding already names. If the binding is
+newer than the pin, update the plugin; do not rebind to the older release.
+
 If the packaged pin cannot be read, `codex-status` reports a
 `release_drift_error` alongside the configured binding.
 

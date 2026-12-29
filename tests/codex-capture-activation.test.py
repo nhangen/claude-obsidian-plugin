@@ -165,9 +165,12 @@ class GuidanceCompatibilityTest(unittest.TestCase):
                 pinned_release_id="a" * 64,
                 pinned_tag="client-v0.3.11",
                 upgrade=(
-                    "re-run codex-activate against the pinned release directory "
-                    "with --create-profile; an existing attached profile cannot "
-                    "be rebound"
+                    "if this binding is older than the pin, install the pinned "
+                    "release, then preview capture-owner.py rebind with --bundle "
+                    "and --release-sha256 and repeat with --apply; it moves every "
+                    "capture setup, including Claude's, and is refused while one "
+                    "is draining. If this binding is newer, update the plugin "
+                    "instead"
                 ),
             ),
         )
@@ -2327,8 +2330,8 @@ print(json.dumps(results))
 
     def test_status_reports_release_drift_without_rewriting_state(self):
         # A pin bump leaves a working but older capture: activation keeps the
-        # release it ran with and a profile cannot be rebound, so status has to
-        # name both identities and the upgrade path, and stay read-only.
+        # release it ran with until rebind moves it, so status has to name both
+        # identities and the upgrade path, and stay read-only.
         self.activate()
         path = self.record_path()
         value = json.loads(path.read_bytes())
@@ -2354,7 +2357,7 @@ print(json.dumps(results))
                 upgrade=status["release_drift"]["upgrade"],
             ),
         )
-        self.assertIn("--create-profile", status["release_drift"]["upgrade"])
+        self.assertIn("capture-owner.py rebind", status["release_drift"]["upgrade"])
         self.assertEqual(self.snapshot(), before)
 
     def test_status_omits_drift_when_the_binding_matches_the_pin(self):

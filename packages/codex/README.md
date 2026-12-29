@@ -26,6 +26,8 @@ directory containing the pinned installer, release metadata, and archive.
 `--reinstall`, `--disable`, `--enable`, and `--rollback` also preview unless
 `--apply` is present. Reinstallation verifies/reuses immutable content and
 retains disabled state. Failed integrity or recovery checks stop setup.
+After a plugin update that changes the pin, rerun the helper with `--apply` and
+reconnect; until then the bundled connections refuse the older runtime.
 
 Runtime lifecycle commands do not configure MCP connections. After separately
 authorized connection setup, the installed `scripts/connection.py setup`
