@@ -1,0 +1,20 @@
+{
+  "repository": "nhangen/obsidian-mcp",
+  "tag": "client-v0.3.11",
+  "sourceCommit": "a86c3b6d722c21e960fd1531cc42c68c25f6c1b1",
+  "releaseId": "f0009571a6e18f4663f3e239446e72388041a03ccccdba936c470458101137f8",
+  "assets": {
+    "obsidian-mcp-client-install": {
+      "sha256": "f1afba67051c573c6d770d9c7316bce34b468d07c8da27904b2f63ce7bc0ec5e",
+      "size": 40176
+    },
+    "obsidian-mcp-client.release.json": {
+      "sha256": "6177a3e41bc0fe3874a1e8d7f42f2e388018349d116c0e439a716d3bd08e3d31",
+      "size": 8970
+    },
+    "obsidian-mcp-client.tgz": {
+      "sha256": "5cc695b2952f2e36ae364581b281be5e991fe2013b039a73e78b3d876e4cddba",
+      "size": 11821374
+    }
+  }
+}
