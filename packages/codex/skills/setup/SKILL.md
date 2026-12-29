@@ -302,8 +302,8 @@ python3 "<installed plugin>/skills/commit-capture/scripts/lib/capture-owner.py" 
   --release-sha256 "<obsidian-mcp-client.release.json sha256 from the pin file>"
 ```
 
-`rebind` moves every capture setup on this machine, including Claude's, and keeps
-their profiles and capture records. Get authorization for that scope, then repeat
+`rebind` moves every setup that capture ownership uses, including Claude's, and
+keeps their profiles and capture records. Get authorization for that scope, then repeat
 with `--apply`. It is refused while a handoff or Codex activation is `draining`;
 finish that first, using the release the binding already names. If the binding is
 newer than the pin, update the plugin; do not rebind to the older release.
@@ -311,10 +311,10 @@ newer than the pin, update the plugin; do not rebind to the older release.
 If the packaged pin cannot be read, `codex-status` reports a
 `release_drift_error` alongside the configured binding.
 
-Before apply, stop older Codex sessions and cached writers, upgrade their guards,
+Before applying an activation, stop older Codex sessions and cached writers, upgrade their guards,
 inspect legacy history, and resolve pending captures through their original
 recovery route. Do not delete or reclassify evidence to obtain a clear drain.
-Only after those checks and explicit handoff authorization, rerun the same plan
+Only after those checks and explicit handoff authorization, rerun the same activation plan
 with `--apply --verification legacy-writers-stopped-and-history-inspected`.
 The attestation is a prerequisite, not proof that the checks actually happened.
 
