@@ -605,7 +605,7 @@ Claude Code supplies `${CLAUDE_PLUGIN_ROOT}`. The Codex skill resolves its bundl
 
 ## MCP connection and advanced runtime setup
 
-The bundled Codex setup skill pins the public runtime to `client-v0.3.11`.
+The bundled Codex setup skill pins the public runtime to `client-v0.3.12`.
 
 For a shared remote server, run `/obsidian:setup` and select remote MCP. The
 wizard reuses the verified public client and registers separate read/write tools
