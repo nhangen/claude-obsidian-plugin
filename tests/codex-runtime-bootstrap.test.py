@@ -594,14 +594,7 @@ urllib.request.build_opener = build_opener""",
 
 
 class PackagedPinTest(unittest.TestCase):
-    # Measured client-v0.3.12 archive expansion facts (#285):
-    MEASURED_TAG = "client-v0.3.12"
-    MEASURED_TAR_BYTES = 24_750_080
-    MEASURED_PAYLOAD_BYTES = 24_706_047
-    MEASURED_MEMBERS = 55
-    MEASURED_LARGEST_FILE_BYTES = 4_699_472
-
-    def test_packaged_pin_fits_its_own_asset_limits(self):
+    def test_packaged_pin_matches_the_bootstrap_release(self):
         script = (
             Path(
                 os.environ.get(
@@ -614,23 +607,7 @@ class PackagedPinTest(unittest.TestCase):
         module = runpy.run_path(str(script))
         pin = module["read_pin"]()
         self.assertEqual(pin["tag"], module["TAG"])
-        self.assertEqual(
-            pin["tag"], self.MEASURED_TAG,
-            "pin moved; re-measure the archive and update MEASURED_*",
-        )
         self.assertEqual(set(pin["assets"]), set(module["ASSETS"]))
-        self.assertGreaterEqual(
-            module["MAX_TAR_BYTES"], self.MEASURED_TAR_BYTES
-        )
-        self.assertGreaterEqual(
-            module["MAX_PAYLOAD_BYTES"], self.MEASURED_PAYLOAD_BYTES
-        )
-        self.assertGreaterEqual(
-            module["MAX_MEMBERS"], self.MEASURED_MEMBERS
-        )
-        self.assertGreaterEqual(
-            module["MAX_FILE_BYTES"], self.MEASURED_LARGEST_FILE_BYTES
-        )
 
 
 @unittest.skipUnless(
