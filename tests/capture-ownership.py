@@ -1984,6 +1984,14 @@ class OwnershipTests(unittest.TestCase):
             timeout=30,
         )
         release = (bundle / "release.json").read_bytes()
+        scripts = ROOT / "packages/codex/skills/setup/scripts"
+        (pin_path,) = scripts.glob("client-v*.pin.json")
+        published = json.loads(pin_path.read_bytes())["assets"]
+        self.assertEqual(
+            hashlib.sha256(release).hexdigest(),
+            published["obsidian-mcp-client.release.json"]["sha256"],
+            "public source does not reproduce the release in " + pin_path.name,
+        )
         for owner in OWNERS:
             with self.subTest(owner=owner):
                 metadata = runpy.run_path(str(owner))["codex_verify"](
