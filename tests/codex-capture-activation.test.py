@@ -257,6 +257,16 @@ class ActivationTest(unittest.TestCase):
         cls.digest = hashlib.sha256(
             (cls.bundle / "release.json").read_bytes()
         ).hexdigest()
+        # sourceCommit and the CI checkout can go stale together and still match.
+        published = cls.pin["assets"]["obsidian-mcp-client.release.json"]["sha256"]
+        if cls.digest != published:
+            raise RuntimeError(
+                "public source at "
+                + head
+                + " does not reproduce the published "
+                + cls.pin["tag"]
+                + " release; check the pin's sourceCommit and the CI fixture ref"
+            )
 
     @classmethod
     def tearDownClass(cls):
